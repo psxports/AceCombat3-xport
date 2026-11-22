@@ -1,8 +1,10 @@
+#include <math.h>
 #include <string.h>
 #include <stddef.h>
 #include <stdlib.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 enum
 {
@@ -96,29 +98,6 @@ typedef char terrain_scratch_publication_layout[sizeof(TERRAIN_STRIP_PUBLICATION
                                                     : -1];
 
 typedef char palette_pixel_upload_layout_check[offsetof(DR_LOAD, code) == 4 && offsetof(DR_LOAD, p) == 16 && offsetof(DR_LOAD, p) + 2 * sizeof(uint32) == 24 ? 1 : -1];
-
-typedef struct
-{
-    uint32 prefix;
-    uint32 projected_indices;
-    uint32 color[3];
-    uint32 uv[3];
-} SCENE_MESH_TRIANGLE_FACE;
-
-typedef struct
-{
-    uint32 prefix;
-    uint32 projected_indices;
-    uint32 color[4];
-    uint32 uv[3];
-} SCENE_MESH_QUAD_FACE;
-
-typedef struct
-{
-    uint32 prefix;
-    uint32 projected_indices;
-    SCENE_LIT_FACE_DATA data;
-} SCENE_LIT_MESH_FACE;
 
 typedef char scene_lit_mesh_face_layout[sizeof(SCENE_LIT_MESH_FACE) == 24 && offsetof(SCENE_LIT_MESH_FACE, projected_indices) == 4 && offsetof(SCENE_LIT_MESH_FACE, data) == 8 ? 1 : -1];
 
@@ -223,6 +202,7 @@ uint32 scene_geometry_collect_primary(SCENE_GEOMETRY_DESCRIPTOR *entries)
         entry->flags = (uint8)value;
         value = actor_traits_object->parameter;
         entry->native_pose = &pose_owner_object->pose;
+        entry->render_slot = (uint8)index;
         entry->parameter = (uint16)value;
 
         value = actor_traits_object->flags;
@@ -257,6 +237,7 @@ uint32 scene_geometry_collect_primary(SCENE_GEOMETRY_DESCRIPTOR *entries)
             entry->flags = 0;
             entry->parameter = 0;
             entry->native_pose = &effect->pose;
+            entry->render_slot = (uint8)(MISSION_ACTOR_COUNT + index);
             entry->selected = 0;
             entry->style = 0;
             entry->variant = 0;
@@ -305,6 +286,7 @@ void scene_geometry_collect_secondary(SCENE_GEOMETRY_DESCRIPTOR *entries)
         entry->flags = (uint8)value;
         value = actor_traits_object->parameter;
         entry->native_pose = &pose_owner_object->pose;
+        entry->render_slot = (uint8)(32 + index);
         entry->parameter = (uint16)value;
 
         value = actor_traits_object->flags;
@@ -364,6 +346,7 @@ void scene_geometry_collect_mission_primary(SCENE_GEOMETRY_DESCRIPTOR *entries)
         entry->flags = actor_traits_object->render_flags;
         value = actor_traits_object->parameter;
         entry->native_pose = &pose_owner_object->pose;
+        entry->render_slot = (uint8)index;
         entry->parameter = (uint16)value;
         value = actor_traits_object->flags;
         type = (sint16)actor_traits_object->kind;
@@ -525,11 +508,11 @@ uint32 scene_geometry_blend_vertices(uint32 factor, SCENE_VERTEX_BLEND_SOURCE so
     return mark + 20;
 }
 
-static uint32 scene_geometry_blend_axes_vertices(uint32 factor, uint32 weight, uint32 base, uint32 first, uint32 second, uint32 dst, SCENE_VERTEX_BLEND_WORK *workspace, const RESOURCE_ASSET_SOURCE *parent)
+static uint32 scene_geometry_blend_axes_vertices(uint32 factor, uint32 weight, uint32 base, uint32 first, uint32 second, uint32 dst, SCENE_VERTEX_BLEND_WORK *workspace, const RESOURCE_ASSET_SOURCE *parent, SCENE_VERTEX_BLEND_PACKED *packed)
 {
     FUNCTION_MARKER(0x80066C18, "ACE3.BIN");
     scene_geometry_blend_vertices(factor, scene_geometry_blend_source(first, second, 0, parent, parent), 0, NULL, workspace, NULL);
-    return scene_geometry_blend_vertices(weight, scene_geometry_blend_source(base, 0, 1, parent, NULL), dst, workspace, NULL, NULL);
+    return scene_geometry_blend_vertices(weight, scene_geometry_blend_source(base, 0, 1, parent, NULL), dst, workspace, NULL, packed);
 }
 
 void scene_geometry_interpolate_sprites(SCENE_GEOMETRY_SPRITE *entries, SCENE_RENDER_STREAM *stream)
@@ -629,7 +612,7 @@ typedef struct
 
 typedef char scene_sprite_scratch_layout_check[offsetof(SCENE_SPRITE_SCRATCH, vertices) == SCENE_SPRITE_PROJECTION_OFFSET && offsetof(SCENE_SPRITE_SCRATCH, subdivision) == SCENE_SUBDIV_SCRATCH_OFFSET && offsetof(SCENE_SPRITE_SCRATCH, frames) == 0x270 && sizeof(SCENE_SPRITE_SCRATCH) == 984 ? 1 : -1];
 
-static RESOURCE_ASSET_SOURCE scene_sprite_vertex_input(const SCENE_GEOMETRY_SPRITE *entry, uint32 address)
+RESOURCE_ASSET_SOURCE scene_sprite_vertex_input(const SCENE_GEOMETRY_SPRITE *entry, uint32 address)
 {
     RESOURCE_ASSET_SOURCE source = entry->vertex_source;
     uint32 offset;
@@ -724,6 +707,7 @@ void scene_geometry_draw_sprites(const SCENE_GEOMETRY_SPRITE *entries, SCENE_REN
         SCENE_SUBDIV_SCRATCH_HEADER *scratch = &work->subdivision;
         scratch->vertex_table = model->vertices + 4;
         SCENE_SUBDIV_INPUT subdivision = {0};
+        subdivision.palette_owner = (uint32)entries->render_slot + 1u;
         subdivision.vertices = vertices;
         subdivision.vertices.data += sizeof(uint32);
         subdivision.vertices.bytes -= sizeof(uint32);
@@ -822,6 +806,7 @@ void scene_geometry_draw_meshes(const SCENE_GEOMETRY_MESH *entries, SCENE_RENDER
         xport_gte_write_control(6, c1);
         xport_gte_write_control(7, c2);
         target = entries->callback;
+        context.render_slot = entries->render_slot;
         if (target != 0)
             target(&context, stream);
         vertex = 0;
@@ -923,6 +908,11 @@ void scene_geometry_interpolate_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER
     while ((sint32)result >= 0)
     {
         SCENE_GEOMETRY_COMPOSITE *record = scene_geometry_composite_record(entries, index);
+        if (record->hd_only)
+        {
+            result = scene_geometry_composite_level(entries, ++index);
+            continue;
+        }
         dst = stream->packet;
         descriptor = record->effect;
         record->vertices_address[2] = dst;
@@ -953,6 +943,24 @@ void scene_geometry_interpolate_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER
     }
 }
 
+uint32 scene_geometry_prelit_factor(const FLIGHT_CONTROL *effect, uint16 ticks)
+{
+    if (!effect)
+        return 0xE00;
+    sint32 light = (sint16)effect->thrust;
+    uint32 factor;
+    if (light < 0x800)
+        factor = 0x1000 - (uint32)(light >> 2);
+    else
+    {
+        light -= 0x800;
+        factor = 0xE00 - (((uint32)light << 1) - (uint32)(light >> 2));
+    }
+    if (ticks & 1)
+        factor += 8 + (uint32)((sint32)factor >> 5);
+    return factor;
+}
+
 void scene_geometry_draw_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entries, uint16 ticks, SCENE_RENDER_STREAM *stream)
 {
     SCENE_MESH_CONTEXT context;
@@ -961,19 +969,26 @@ void scene_geometry_draw_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entri
     uint32 index = 0, result = scene_geometry_composite_level(entries, 0);
     uint32 packet, ot, old, depth, c0, c1, c2;
     SCENE_GEOMETRY_COMPOSITE_CALLBACK target;
-    uint32 source, row, vertex, factor;
-    sint32 i, count, light, f0, f1, f2;
+    uint32 source, row, vertex;
+    sint32 i, count, f0, f1, f2;
     FUNCTION_MARKER(0x800637B0, "ACE3.BIN");
     context.ticks = ticks;
     while ((sint32)result >= 0)
     {
         const SCENE_GEOMETRY_COMPOSITE *record = scene_geometry_composite_record(entries, index);
+        if (record->hd_only)
+        {
+            hd_mission_capture_aircraft(record, ticks);
+            result = scene_geometry_composite_level(entries, ++index);
+            continue;
+        }
         packet = stream->packet;
         stream->packet = packet + 156;
         uint32 *local_ot = mission_packet_span(packet, 39 * sizeof(*local_ot));
         ClearOTagR(local_ot, 39);
         depth = record->depth;
         context.depth_bias = (uint16)(depth);
+        context.render_slot = record->render_slot;
         if (depth - 31 < 0x77D9)
         {
             ot = stream->ordering + (uint32)((sint32)depth >> 3) * 4;
@@ -1020,6 +1035,7 @@ void scene_geometry_draw_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entri
             if (target != 0)
                 target(&context, effect, stream);
         }
+        hd_mission_capture_aircraft(record, ticks);
         for (i = 0; i < 5; ++i)
         {
             vertex = 0;
@@ -1066,24 +1082,7 @@ void scene_geometry_draw_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entri
                 xport_gte_write_control(21, f0 >> 2);
                 xport_gte_write_control(22, f1 >> 2);
                 xport_gte_write_control(23, f2 >> 2);
-                effect = record->effect;
-                factor = 0xE00;
-                if (effect != 0)
-                {
-                    light = (sint16)effect->thrust;
-                    if (light < 0x800)
-                    {
-                        factor = 0x1000 - (uint32)(light >> 2);
-                    }
-                    else
-                    {
-                        light -= 0x800;
-                        factor = 0xE00 - (((uint32)light << 1) - (uint32)(light >> 2));
-                    }
-                    if (context.ticks & 1)
-                        factor = factor + 8 + (uint32)((sint32)factor >> 5);
-                }
-                xport_gte_write_data(8, factor);
+                xport_gte_write_data(8, scene_geometry_prelit_factor(record->effect, context.ticks));
                 stream->primitives = model->triangles;
                 scene_geometry_emit_prelit_triangles(&context, stream, &projected, &record->model_source);
                 stream->primitives = model->quads;
@@ -1099,11 +1098,10 @@ void scene_geometry_draw_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entri
     }
 }
 
-uint32 scene_geometry_blend_axes(sint32 count, sint32 mode, const uint32 source[5], uint32 dst, SCENE_VERTEX_BLEND_WORK *workspace, const RESOURCE_ASSET_SOURCE *parent)
+static uint32 scene_geometry_blend_axes_to(sint32 count, sint32 mode, const uint32 source[5], uint32 dst, SCENE_VERTEX_BLEND_WORK *workspace, const RESOURCE_ASSET_SOURCE *parent, SCENE_VERTEX_BLEND_PACKED *packed)
 {
     uint32 base, first, second, total, product, factor;
     sint32 numerator, denominator, quotient, ratio, weight;
-    FUNCTION_MARKER(0x80066EF8, "ACE3.BIN");
     base = source[0];
     if (count < 0)
     {
@@ -1144,7 +1142,13 @@ uint32 scene_geometry_blend_axes(sint32 count, sint32 mode, const uint32 source[
     weight = (sint32)product >> 12;
     if (weight >= 0x1001)
         weight = 0x1000;
-    return scene_geometry_blend_axes_vertices(ratio, weight, base, first, second, dst, workspace, parent);
+    return scene_geometry_blend_axes_vertices(ratio, weight, base, first, second, dst, workspace, parent, packed);
+}
+
+uint32 scene_geometry_blend_axes(sint32 count, sint32 mode, const uint32 source[5], uint32 dst, SCENE_VERTEX_BLEND_WORK *workspace, const RESOURCE_ASSET_SOURCE *parent)
+{
+    FUNCTION_MARKER(0x80066EF8, "ACE3.BIN");
+    return scene_geometry_blend_axes_to(count, mode, source, dst, workspace, parent, NULL);
 }
 
 uint32 scene_geometry_blend_pair(sint32 count, const uint32 source[2], uint32 dst, const RESOURCE_ASSET_SOURCE *parent)
@@ -1173,6 +1177,27 @@ uint32 scene_geometry_blend_signed_axis(sint32 count, const uint32 source[3], ui
     return scene_geometry_blend_vertices(count, scene_geometry_blend_source(first, second, 0, parent, parent), dst, NULL, NULL, NULL);
 }
 
+sint32 scene_geometry_hd_aircraft_vertices(const SCENE_GEOMETRY_COMPOSITE *input, RESOURCE_ASSET_SOURCE vertices[5], RESOURCE_ASSET_SOURCE targets[10])
+{
+    const GAME_SCENE_ASSETS *assets = &game_runtime.scene_assets;
+    const RESOURCE_ASSET_SOURCE *source = &input->model_source;
+    memcpy(vertices, input->vertex_sources, sizeof(input->vertex_sources));
+    if (!assets->aircraft_headers || !source->data || source->data != assets->aircraft_model_source.data)
+        return 0;
+    for (uint32 i = 0; i < 5; ++i)
+    {
+        const SCENE_MESH_MODEL_HEADER *model = input->models_data[i];
+        vertices[i] = model ? scene_mesh_vertex_input(*source, scene_mesh_model_vertices(model, 2)) : (RESOURCE_ASSET_SOURCE){0};
+    }
+    if (input->effect)
+        for (uint32 i = 0; i < 10; ++i)
+        {
+            const SCENE_MESH_MODEL_HEADER *model = assets->aircraft_headers[2u + i];
+            targets[i] = model ? scene_mesh_vertex_input(*source, scene_mesh_model_vertices(model, 2)) : (RESOURCE_ASSET_SOURCE){0};
+        }
+    return 1;
+}
+
 uint32 scene_geometry_draw_mesh_style_1(const SCENE_MESH_CONTEXT *state, SCENE_RENDER_STREAM *stream)
 {
     XY center;
@@ -1181,7 +1206,7 @@ uint32 scene_geometry_draw_mesh_style_1(const SCENE_MESH_CONTEXT *state, SCENE_R
     uint32 packet, value, depth, screen_height, shift, numerator, size, bucket_offset, ordering, head, half, result;
     FUNCTION_MARKER(0x8008D4E8, "ACE3.BIN");
     xport_gte_write_data(0, 0);
-    xport_gte_write_data(1, 0xFFFFFFE2);
+    xport_gte_write_data(1, (uint32)SCENE_MESH_BILLBOARD_Z);
     packet = stream->packet;
     xport_gte_execute(0x180001);
     poly = (POLY_FT4 *)mission_packet_span(packet, sizeof(*poly));
@@ -1196,7 +1221,7 @@ uint32 scene_geometry_draw_mesh_style_1(const SCENE_MESH_CONTEXT *state, SCENE_R
     screen_height = xport_gte_read_control(26);
     shift = state->level;
     depth = (sint32)depth >> (shift & 31);
-    numerator = screen_height << 3;
+    numerator = screen_height * SCENE_MESH_BILLBOARD_WIDTH;
     if (depth - 31 >= 0x77D9)
         return numerator;
     if (depth == 0)
@@ -1204,8 +1229,8 @@ uint32 scene_geometry_draw_mesh_style_1(const SCENE_MESH_CONTEXT *state, SCENE_R
     if (depth == 0xFFFFFFFF && numerator == 0x80000000)
         xport_mips_break(6);
     size = (sint32)numerator / (sint32)depth;
-    if ((sint32)size < 3)
-        size = 3;
+    if ((sint32)size < SCENE_MESH_BILLBOARD_MIN_SIZE)
+        size = SCENE_MESH_BILLBOARD_MIN_SIZE;
     bucket_offset = (uint32)((sint32)depth >> 3) << 2;
     ordering = stream->ordering;
     ot_entry = (uint32 *)mission_ot_span(ordering + bucket_offset, sizeof(*ot_entry));
@@ -1237,19 +1262,9 @@ uint32 scene_geometry_draw_mesh_style_1(const SCENE_MESH_CONTEXT *state, SCENE_R
     value = (uint16)center.y;
     result = value + size;
     poly->p[3].xy.y = (sint16)(uint16)(result);
+    hd_mission_capture_mesh_billboard(state->render_slot, packet, bucket_offset >> 2);
     return result;
 }
-
-typedef struct
-{
-    POLY_G4 first;
-    POINT_C second[4];
-} SCENE_GLOW_PAIR_PACKET;
-
-typedef struct
-{
-    SCENE_GLOW_PAIR_PACKET pair[3];
-} SCENE_GLOW_PACKET_BATCH;
 
 typedef char scene_glow_packet_batch_layout_check[sizeof(POLY_G4) == 36 && sizeof(POINT_C) == 8 && offsetof(SCENE_GLOW_PAIR_PACKET, second) == 36 && sizeof(SCENE_GLOW_PAIR_PACKET) == 68 && sizeof(SCENE_GLOW_PACKET_BATCH) == 204 ? 1 : -1];
 
@@ -1277,6 +1292,7 @@ uint32 scene_geometry_draw_mesh_style_2(const SCENE_MESH_CONTEXT *state, SCENE_R
     xport_gte_write_data(6, 0x00C04343);
     xport_gte_write_data(8, 1118);
     packet = stream->packet;
+    const uint32 batch_start = packet;
     xport_gte_execute(0x780010);
     batch = mission_packet_span(packet, sizeof(*batch));
     poly[0] = &batch->pair[0].first;
@@ -1292,7 +1308,7 @@ uint32 scene_geometry_draw_mesh_style_2(const SCENE_MESH_CONTEXT *state, SCENE_R
     color = xport_gte_read_data(22);
     work.shaded_color = color;
     xport_gte_write_data(0, 0);
-    xport_gte_write_data(1, -32);
+    xport_gte_write_data(1, (uint32)SCENE_MESH_GLOW_Z);
     xport_gte_execute(0x180001);
     cursor = packet;
     index = 0;
@@ -1317,7 +1333,7 @@ uint32 scene_geometry_draw_mesh_style_2(const SCENE_MESH_CONTEXT *state, SCENE_R
     numerator = scale << 4;
     if (distance - 31 >= 0x77D9)
         return numerator;
-    numerator = (numerator - scale) << 1;
+    numerator = scale * SCENE_MESH_GLOW_WIDTH;
     if (distance == 0)
         xport_mips_break(7);
     if (distance == 0xFFFFFFFF && numerator == 0x80000000)
@@ -1338,8 +1354,8 @@ uint32 scene_geometry_draw_mesh_style_2(const SCENE_MESH_CONTEXT *state, SCENE_R
     link_bytes[2] = (packet >> 16);
     stream->packet = packet + 204;
     value = work.width;
-    if ((sint32)value < 8)
-        work.width = 8;
+    if ((sint32)value < SCENE_MESH_GLOW_MIN_SIZE)
+        work.width = SCENE_MESH_GLOW_MIN_SIZE;
     cursor = packet;
     index = 0;
     screen = work.center.xy;
@@ -1432,6 +1448,7 @@ uint32 scene_geometry_draw_mesh_style_2(const SCENE_MESH_CONTEXT *state, SCENE_R
     poly0->p[2].xy.y = (sint16)(uint16)(value);
     value = (uint32)(uint16)work.center.y + quarter;
     points1[2].xy.y = (sint16)(uint16)(value);
+    hd_mission_capture_mesh_glow(state->render_slot, batch_start, (uint32)((sint32)distance >> 3), work.center, work.width);
     return value;
 }
 
@@ -1505,7 +1522,7 @@ static uint32 scene_geometry_prepare_ring(SCENE_RING_WORK *work, uint32 shift, u
 
 typedef char scene_aux_packet_layout_check[sizeof(DR_TPAGE) == 8 && offsetof(DR_TPAGE, code) == 4 && sizeof(DR_MOVE) == 24 && offsetof(DR_MOVE, code) == 4 && sizeof(POLY_G4) == 36 && offsetof(POLY_G4, p) == 4 && sizeof(POINT_C) == 8 && offsetof(POINT_C, xy) == 4 && sizeof(POLY_FT4) == 40 && offsetof(POLY_FT4, p) == 8 && sizeof(POINT_T) == 8 && offsetof(POINT_T, uv) == 4 && offsetof(POINT_T, attr) == 6 && offsetof(POLY_FT4, p) + 3 * sizeof(POINT_T) + offsetof(POINT_T, attr) == 38 ? 1 : -1];
 
-static uint32 scene_geometry_draw_ring(SCENE_RING_WORK *work, uint32 count, uint32 angle, uint32 prior_result, SCENE_RENDER_STREAM *stream)
+static uint32 scene_geometry_draw_ring(SCENE_RING_WORK *work, uint32 count, uint32 angle, uint32 prior_result, SCENE_RENDER_STREAM *stream, const SCENE_MESH_CONTEXT *owner, uint32 first_quad)
 {
     uint32 *ordering_word;
     P_TAG *packet_link;
@@ -1533,9 +1550,27 @@ static uint32 scene_geometry_draw_ring(SCENE_RING_WORK *work, uint32 count, uint
     work->vertex[2].vz = (sint16)(uint16)((sint32)value >> 16);
     step = 4096 / (sint32)count;
     work->vertex[2].vx = (sint16)(uint16)(value);
+    float model_scale = (float)(1u << (owner->level & 31u));
+    const VECTORF origin = {work->origin.vx * model_scale, work->origin.vy * model_scale, work->origin.vz * model_scale};
+    MATRIXF local_rotation;
+    for (uint32 row = 0; row < 3; ++row)
+        for (uint32 column = 0; column < 3; ++column)
+            local_rotation.m[row][column] = work->rotation.m[row][column] / 4096.0f;
+    static const uint8 outputs[] = {0, 1, 3};
     do
     {
         POLY_G4 *ring = mission_packet_span(cursor, sizeof(*ring));
+        VECTORF corners[4];
+        corners[2] = origin;
+        for (uint32 j = 0; j < 3; ++j)
+        {
+            const SVECTOR *vertex = &work->vertex[j];
+            VECTORF *local = &corners[outputs[j]];
+            const VECTORF point = {(float)vertex->vx, (float)vertex->vy, (float)vertex->vz};
+            ApplyMatrixf(&local_rotation, &point, local);
+            *local = (VECTORF){local->vx + origin.vx, local->vy + origin.vy, local->vz + origin.vz};
+        }
+        hd_mission_capture_mesh_ring(owner->render_slot, first_quad + index, cursor, work->bucket, work->width, corners);
         value = ((uint32)(uint16)work->vertex[0].vx | ((uint32)(uint16)work->vertex[0].vy << 16));
         xport_gte_write_data(0, value);
         value = (uint32)(uint16)work->vertex[0].vz;
@@ -1624,7 +1659,7 @@ uint32 scene_geometry_draw_mesh_style_3(const SCENE_MESH_CONTEXT *object, SCENE_
     result = scene_geometry_prepare_ring(&work, shift, scale);
     if (result == 0)
         return result;
-    result = scene_geometry_draw_ring(&work, 3, 341, result, stream);
+    result = scene_geometry_draw_ring(&work, 3, 341, result, stream, object, 0);
     a = work.saved_control[0];
     b = work.saved_control[1];
     xport_gte_write_control(0, a);
@@ -1676,7 +1711,7 @@ uint32 scene_geometry_draw_mesh_style_4(const SCENE_MESH_CONTEXT *object, SCENE_
     result = scene_geometry_prepare_ring(&work, shift, scale);
     if (result == 0)
         return result;
-    result = scene_geometry_draw_ring(&work, 5, 318, result, stream);
+    result = scene_geometry_draw_ring(&work, 5, 318, result, stream, object, 0);
     a = work.saved_control[0];
     b = work.saved_control[1];
     xport_gte_write_control(0, a);
@@ -1728,7 +1763,7 @@ uint32 scene_geometry_draw_mesh_style_5(const SCENE_MESH_CONTEXT *object, SCENE_
     result = scene_geometry_prepare_ring(&work, shift, scale);
     if (result == 0)
         return result;
-    result = scene_geometry_draw_ring(&work, 3, 0 - (uint32)318, result, stream);
+    result = scene_geometry_draw_ring(&work, 3, 0 - (uint32)318, result, stream, object, 0);
     a = work.saved_control[0];
     b = work.saved_control[1];
     xport_gte_write_control(0, a);
@@ -1752,7 +1787,7 @@ uint32 scene_geometry_draw_mesh_style_5(const SCENE_MESH_CONTEXT *object, SCENE_
     result = scene_geometry_prepare_ring(&work, shift, scale);
     if (result == 0)
         return result;
-    result = scene_geometry_draw_ring(&work, 3, 318, result, stream);
+    result = scene_geometry_draw_ring(&work, 3, 318, result, stream, object, 3);
     a = work.saved_control[0];
     b = work.saved_control[1];
     xport_gte_write_control(0, a);
@@ -1808,6 +1843,11 @@ typedef struct
 typedef char scene_composite_packet_layout_check[sizeof(POLY_G4) == 36 && offsetof(POLY_G4, p) == 4 && sizeof(POLY_G3) == 28 && offsetof(POLY_G3, p) == 4 && sizeof(POINT_C) == 8 && offsetof(POINT_C, xy) == 4 && sizeof(DR_TPAGE) == 8 && offsetof(DR_TPAGE, code) == 4 && sizeof(DR_MODE) == 12 && offsetof(DR_MODE, code) == 4 && sizeof(SCENE_COMPOSITE_SEGMENT_PACKET) == 40 && offsetof(SCENE_COMPOSITE_SEGMENT_PACKET, rgbc) == 24 && offsetof(SCENE_COMPOSITE_SEGMENT_PACKET, sprite) == 28 && offsetof(SCENE_COMPOSITE_SEGMENT_PACKET, size) == 36 ? 1 : -1];
 
 static void scene_geometry_draw_composite_segments(const SCENE_MESH_CONTEXT *state, SCENE_COMPOSITE_THRUST_WORK *effect, uint32 phase_origin, SCENE_RENDER_STREAM *stream);
+
+static SVECTOR scene_composite_vector(uint32 xy, uint32 z)
+{
+    return (SVECTOR){(sint16)xy, (sint16)(xy >> 16), (sint16)z, 0};
+}
 
 void scene_geometry_draw_composite_variant_1(const SCENE_MESH_CONTEXT *state, FLIGHT_CONTROL *record, SCENE_RENDER_STREAM *stream)
 {
@@ -1993,6 +2033,13 @@ void scene_geometry_draw_composite_variant_1(const SCENE_MESH_CONTEXT *state, FL
         quads[1].p[1].xy.xy = value;
         value = xport_gte_read_data(14);
         quads[0].p[3].xy.xy = value;
+        const SVECTOR direction = scene_composite_vector(work.direction.xy.xy, work.direction.z);
+        const SVECTOR blended = scene_composite_vector(work.blended.xy.xy, work.blended.z);
+        const SVECTOR glow[2][4] = {
+            {scene_composite_vector(emitter->tip_xy[0], emitter->tip_z_word[0]), blended, direction, scene_composite_vector(emitter->tip_xy[1], emitter->tip_z_word[1])},
+            {scene_composite_vector(work.edge[0].xy.xy, work.edge[0].z), blended, direction, scene_composite_vector(work.edge[1].xy.xy, work.edge[1].z)},
+        };
+        hd_mission_capture_engine(state->render_slot, i, packet, glow);
         ordering = state->local_ot + 19 + (sint32)bucket;
         start = stream->packet;
         effect_light_prepend_chain(ordering, 2, start, packet + 36, seed);
@@ -2025,14 +2072,15 @@ typedef struct
     MATRIX rotation;
     MATRIX scale;
     SVECTOR center;
-    SVECTOR vertex[16];
+    SVECTOR vertex[HD_HALO_SECTORS];
     SCENE_COMPOSITE_LIGHT_SCREEN projected_center;
-    SCENE_COMPOSITE_LIGHT_SCREEN projected[17];
+    SCENE_COMPOSITE_LIGHT_SCREEN projected[HD_HALO_SECTORS + 1];
 } SCENE_COMPOSITE_LIGHT_WORK;
 
 void scene_geometry_draw_composite_variant_2(const SCENE_MESH_CONTEXT *state, FLIGHT_CONTROL *effect, SCENE_RENDER_STREAM *stream)
 {
     SCENE_COMPOSITE_LIGHT_WORK work;
+    uint32 triangles[HD_HALO_SECTORS] = {0};
     uint32 flags, color, a, b, c, value, index, trig_phase, packet, preamble, start, center, clip_center, clip_previous, clip_next, screen, next, area;
     uint32 *ordering;
     FUNCTION_MARKER(0x8008C9D4, "ACE3.BIN");
@@ -2098,7 +2146,7 @@ void scene_geometry_draw_composite_variant_2(const SCENE_MESH_CONTEXT *state, FL
         ApplyMatrixSV(&work.rotation, work.vertex + index, work.vertex + index);
         index += 1;
         trig_phase += 256;
-    } while (index < 16);
+    } while (index < HD_HALO_SECTORS);
     a = work.saved_control[0];
     b = work.saved_control[1];
     xport_gte_write_control(0, a);
@@ -2144,14 +2192,14 @@ void scene_geometry_draw_composite_variant_2(const SCENE_MESH_CONTEXT *state, FL
         value = xport_gte_read_data(14);
         work.projected[index].xy.xy = value;
         index += 1;
-    } while (index < 16);
-    value = game_screen_clip(work.projected[15].xy.xy);
-    work.projected[15].clip = value;
+    } while (index < HD_HALO_SECTORS);
+    value = game_screen_clip(work.projected[HD_HALO_SECTORS - 1].xy.xy);
+    work.projected[HD_HALO_SECTORS - 1].clip = value;
     a = work.projected[0].xy.xy;
     b = work.projected[0].clip;
     clip_center = work.projected_center.clip;
-    work.projected[16].xy.xy = a;
-    work.projected[16].clip = b;
+    work.projected[HD_HALO_SECTORS].xy.xy = a;
+    work.projected[HD_HALO_SECTORS].clip = b;
     xport_gte_write_data(12, center);
     clip_previous = work.projected[0].clip;
     index = 0;
@@ -2182,11 +2230,13 @@ void scene_geometry_draw_composite_variant_2(const SCENE_MESH_CONTEXT *state, FL
             {
                 triangle->tag = (next & 0xFFFFFF) | 0x06000000;
                 triangle->p[0].rgbc.rgbc = 0x32030303;
+                triangles[index] = packet;
                 packet = next;
             }
         }
         index += 1;
-    } while (index < 16);
+    } while (index < HD_HALO_SECTORS);
+    hd_mission_capture_halo(state->render_slot, &work.center, work.vertex, start + 8, triangles, packet);
     mask_packet = mission_packet_span(packet, sizeof(*mask_packet));
     mask_packet->tag = 0x01000000;
     mask_packet->code[0] = 0xE6000000;
@@ -2340,6 +2390,7 @@ uint32 scene_draw_clip_mask(uint32 ordering, uint32 packet, const PSX_RECT *rect
     value = effect_light.flags;
     indices = game_runtime.mission_depth_buckets;
     mask_command = (value & 4) != 0 ? 0xE6000001 : 0xE6000000;
+    hd_mission_use_depth_palette((value & 4u) != 0);
     for (index = 0; index < 16; ++index, ++indices)
     {
         value = ((sint16)*indices);
@@ -2536,9 +2587,10 @@ void scene_geometry_draw_detail_0(EFFECT_FRAME_CONTEXT *frame)
         value = 0;
     else if ((sint32)value > 10)
         value = 10;
-    xport_gte_write_control(26, 160 - value);
+    const uint16 strip_focal = (uint16)(160 - value);
+    xport_gte_write_control(26, strip_focal);
     output = packet + 4;
-    for (index = 0; index < 16; ++index)
+    for (index = 0; index < HD_DETAIL_STRIPS; ++index)
     {
         /* only the first 38 bytes are touched before culling */
         POLY_FT4 *poly = mission_packet_span(packet, offsetof(POLY_FT4, p) + 3 * sizeof(POINT_T) + offsetof(POINT_T, attr));
@@ -2625,6 +2677,7 @@ void scene_geometry_draw_detail_0(EFFECT_FRAME_CONTEXT *frame)
             quad.scale[1] = 0;
         poly = mission_packet_span(packet, sizeof(*poly));
         effect_quad_build(poly->p, &quad);
+        hd_mission_capture_detail_strip(index, packet, strip_focal, context.vertex);
         output += 40;
         packet += 40;
     next_particle_8e038:
@@ -2638,6 +2691,7 @@ void scene_geometry_draw_detail_0(EFFECT_FRAME_CONTEXT *frame)
         result = frame->ot + 112;
         /* DMA packets and ordering heads are word aligned; LWL low byte is discarded by SWL */
         value = effect_light_prepend_chain(mission_ot_span((result + 2) & 0xFFFFFFFC, sizeof(uint32)), (result + 2) & 3, head, tail, 0);
+        hd_mission_add_local_quad_packets(head, packet);
         frame->packet = packet;
     }
     value = frame->projection;
@@ -2678,8 +2732,8 @@ void scene_geometry_draw_detail_1(EFFECT_FRAME_CONTEXT *frame)
     camera_y = frame->camera.word[1];
     value = game_runtime.world_settings.ground_offset;
     height = camera_y + value;
-    if (count >= 86)
-        count = 85;
+    if (count > HD_DETAIL_LINE_GROUPS)
+        count = HD_DETAIL_LINE_GROUPS;
     if ((sint32)height < 0)
         height = (uint32)(sint32)game_runtime.scene_assets.environment.layer[1].height - ((game_runtime.scene_assets.environment.layer[1].count >> 1) * game_runtime.scene_assets.environment.layer[1].slope) - ((uint32)((sint32)camera_y >> 12) + 2048);
     else
@@ -2778,6 +2832,8 @@ void scene_geometry_draw_detail_1(EFFECT_FRAME_CONTEXT *frame)
             value = z + random;
             context.vertex[0].vy = (sint16)(uint16)((b & 0x1FFF) - 4096);
             context.vertex[0].vz = (sint16)(uint16)((value & 0x1FFF) - 4096);
+            const VECTOR position = {(sint32)xport_gte_read_data(25), (sint32)xport_gte_read_data(26), (sint32)xport_gte_read_data(27)};
+            hd_mission_capture_detail_line_start(group * HD_DETAIL_LINES_PER_GROUP + vertex, &position);
             depth = xport_gte_read_data(19);
             value = xport_gte_read_data(14);
             fade = depth - 8192;
@@ -2828,10 +2884,13 @@ void scene_geometry_draw_detail_1(EFFECT_FRAME_CONTEXT *frame)
     xport_gte_write_data(1, value);
     xport_gte_execute(0x486012);
     value = xport_gte_read_data(25);
+    context.matrix.t[0] = (sint32)value;
     xport_gte_write_control(5, value);
     value = xport_gte_read_data(26);
+    context.matrix.t[1] = (sint32)value;
     xport_gte_write_control(6, value);
     value = xport_gte_read_data(27);
+    context.matrix.t[2] = (sint32)(value + 8192);
     xport_gte_write_control(7, value + 8192);
     packet = frame->packet;
     context.vertex[0].vx = (sint16)(uint16)((x & 0x1FFF) - 4096);
@@ -2855,6 +2914,7 @@ void scene_geometry_draw_detail_1(EFFECT_FRAME_CONTEXT *frame)
     }
     for (group = 0; (sint32)group < (sint32)count; ++group)
     {
+        hd_mission_capture_detail_line_ends(group * HD_DETAIL_LINES_PER_GROUP, context.vertex, &context.matrix);
         gte_ldv3(context.vertex, context.vertex + 1, context.vertex + 2);
         for (vertex = 0; vertex < 3; ++vertex)
         {
@@ -2895,6 +2955,7 @@ void scene_geometry_draw_detail_1(EFFECT_FRAME_CONTEXT *frame)
     start = frame->packet;
     ordering += 112;
     effect_light_prepend_chain(mission_ot_span((ordering + 2) & 0xFFFFFFFC, sizeof(uint32)), (ordering + 2) & 3, start, tail, 0);
+    hd_mission_set_detail_line_packets(start, start, packet, 28);
     frame->packet = packet;
     a = context.rotation[0];
     b = context.rotation[1];
@@ -3013,8 +3074,10 @@ void scene_geometry_draw_detail_2(EFFECT_FRAME_CONTEXT *frame)
     origin = effect_noise.sample;
     result = (z & 0x3FFF) - 0x2000;
     context.vertex[0].vz = (sint16)(uint16)(result);
-    while ((sint32)count > 0)
+    for (uint32 index = 0; (sint32)count > 0; ++index, --count)
     {
+        const SVECTOR center = context.vertex[0];
+        hd_mission_capture_detail_billboard(index, xport_gte_read_data(6), &center);
         value = ((uint32)(uint16)context.vertex[0].vx | ((uint32)(uint16)context.vertex[0].vy << 16));
         xport_gte_write_data(0, value);
         value = (uint16)context.vertex[0].vz;
@@ -3079,7 +3142,6 @@ void scene_geometry_draw_detail_2(EFFECT_FRAME_CONTEXT *frame)
                 packet += 40;
             }
         }
-        --count;
     }
     start = frame->packet;
     tail = packet - 40;
@@ -3088,6 +3150,7 @@ void scene_geometry_draw_detail_2(EFFECT_FRAME_CONTEXT *frame)
         ordering = frame->ot;
         result = ordering + 112;
         effect_light_prepend_chain(mission_ot_span((result + 2) & 0xFFFFFFFC, sizeof(uint32)), (result + 2) & 3, start, tail, 0);
+        hd_mission_add_local_quad_packets(start, packet);
         frame->packet = packet;
     }
     a = context.rotation[0];
@@ -3113,6 +3176,7 @@ void scene_geometry_draw_detail_3(EFFECT_FRAME_CONTEXT *frame)
     const uint16 *origin;
     uint32 height, camera_y, value, result, a, b, c, x, y, z, packet, random, depth, fade, group, vertex, ordering, start, tail;
     FUNCTION_MARKER(0x8008E4F8, "ACE3.BIN");
+    const uint32 detail_first = frame->packet;
     a = xport_gte_read_control(0);
     b = xport_gte_read_control(1);
     context.rotation[0] = a;
@@ -3227,6 +3291,8 @@ void scene_geometry_draw_detail_3(EFFECT_FRAME_CONTEXT *frame)
             value = z + random;
             context.vertex[0].vy = (sint16)(uint16)((b & 0x1FFF) - 4096);
             context.vertex[0].vz = (sint16)(uint16)((value & 0x1FFF) - 4096);
+            const VECTOR position = {(sint32)xport_gte_read_data(25), (sint32)xport_gte_read_data(26), (sint32)xport_gte_read_data(27)};
+            hd_mission_capture_detail_line_start(group * HD_DETAIL_LINES_PER_GROUP + vertex, &position);
             depth = xport_gte_read_data(19);
             value = xport_gte_read_data(14);
             fade = depth - 8192;
@@ -3276,10 +3342,13 @@ void scene_geometry_draw_detail_3(EFFECT_FRAME_CONTEXT *frame)
     xport_gte_write_data(1, value);
     xport_gte_execute(0x486012);
     value = xport_gte_read_data(25);
+    context.matrix.t[0] = (sint32)value;
     xport_gte_write_control(5, value);
     value = xport_gte_read_data(26);
+    context.matrix.t[1] = (sint32)value;
     xport_gte_write_control(6, value);
     value = xport_gte_read_data(27);
+    context.matrix.t[2] = (sint32)(value + 8192);
     xport_gte_write_control(7, value + 8192);
     packet = frame->packet;
     context.vertex[0].vx = (sint16)(uint16)((x & 0x1FFF) - 4096);
@@ -3302,6 +3371,7 @@ void scene_geometry_draw_detail_3(EFFECT_FRAME_CONTEXT *frame)
     }
     for (group = 0; group < 64; ++group)
     {
+        hd_mission_capture_detail_line_ends(group * HD_DETAIL_LINES_PER_GROUP, context.vertex, &context.matrix);
         gte_ldv3(context.vertex, context.vertex + 1, context.vertex + 2);
         for (vertex = 0; vertex < 3; ++vertex)
         {
@@ -3345,6 +3415,7 @@ void scene_geometry_draw_detail_3(EFFECT_FRAME_CONTEXT *frame)
         ordering = frame->ot;
         result = ordering + 16376;
         effect_light_prepend_chain(mission_ot_span((result + 2) & 0xFFFFFFFC, sizeof(uint32)), (result + 2) & 3, start, tail, 0);
+        hd_mission_set_detail_line_packets(detail_first, start, packet, 4094);
         frame->packet = packet;
     }
     a = context.rotation[0];
@@ -3433,7 +3504,7 @@ void scene_geometry_draw_detail_4(EFFECT_FRAME_CONTEXT *frame)
     context.vertex[0].vy = (sint16)(uint16)(y);
     result = (z & 0x3FFF) - 0x2000;
     context.vertex[0].vz = (sint16)(uint16)(result);
-    do
+    for (uint32 index = 0; (sint32)count > 0; ++index, --count)
     {
         value = ((uint32)(uint16)context.vertex[0].vx | ((uint32)(uint16)context.vertex[0].vy << 16));
         xport_gte_write_data(0, value);
@@ -3459,23 +3530,23 @@ void scene_geometry_draw_detail_4(EFFECT_FRAME_CONTEXT *frame)
         value = xport_gte_read_data(14);
         context.screen.xy = value;
         if ((sint32)depth <= 0)
-            goto next_effect_8f580;
+            continue;
         absolute = context.screen.y;
         if (absolute < 0)
             absolute = -absolute;
         result = absolute < 161;
         if (result == 0)
-            goto next_effect_8f580;
+            continue;
         absolute = context.screen.x;
         if (absolute < 0)
             absolute = -absolute;
         result = (sint32)depth < 2192;
         if (absolute >= 251)
-            goto next_effect_8f580;
+            continue;
         fade = (sint32)depth < 2192 ? (2192 - depth) << 1 : (uint32)((sint32)(depth - 4415) >> 2);
         result = (sint32)fade < 4097;
         if (result == 0)
-            goto next_effect_8f580;
+            continue;
         value = (uint16)context.vertex[2].vz;
         xport_gte_write_data(1, value);
         value = ((uint32)(uint16)context.vertex[2].vx | ((uint32)(uint16)context.vertex[2].vy << 16));
@@ -3528,7 +3599,7 @@ void scene_geometry_draw_detail_4(EFFECT_FRAME_CONTEXT *frame)
         result = xport_gte_read_data(19);
         slot <<= 2;
         if ((sint32)result <= 0)
-            goto next_effect_8f580;
+            continue;
         ordering = frame->ot;
         value = *(uint32 *)mission_ot_span(ordering + slot, sizeof(uint32));
         quad->tag = (uint32)(value | 0x09000000);
@@ -3548,10 +3619,17 @@ void scene_geometry_draw_detail_4(EFFECT_FRAME_CONTEXT *frame)
             value = xport_gte_read_data(22);
             quad->rgbc.rgbc = (uint32)(value);
         }
+        const sint16 local_y = context.vertex[0].vy;
+        const SVECTOR corners[4] = {
+            {(sint16)old_x, local_y, (sint16)old_z},
+            {context.vertex[2].vx, local_y, (sint16)old_z},
+            {(sint16)old_x, local_y, context.vertex[2].vz},
+            context.vertex[2],
+        };
+        hd_mission_capture_detail_plane(index, packet, slot >> 2, corners);
         packet += 40;
-    next_effect_8f580:
-        --count;
-    } while ((sint32)count > 0);
+    }
+    hd_mission_add_local_quad_packets(frame->packet, packet);
     frame->packet = packet;
     a = context.rotation[0];
     b = context.rotation[1];
@@ -3574,6 +3652,8 @@ uint32 scene_geometry_emit_bucket_copies(uint32 ordering, uint32 packet)
     const uint16 *indices;
     uint32 first, second, third, fourth, fifth, sixth, i, index, bucket, tag, link;
     FUNCTION_MARKER(0x8005EFF0, "ACE3.BIN");
+    hd_mission_use_depth_palette(0);
+    hd_mission_copy_fog_palette();
     first = packet_template[0];
     second = packet_template[1];
     third = packet_template[2];
@@ -4158,6 +4238,7 @@ uint32 scene_subdiv_draw_flat_quad(SCENE_SUBDIV_SCRATCH_HEADER *scratch, SCENE_R
             continue;
         }
         depth = ((sint32)depth >> 3);
+        hd_mission_capture_subdiv_bucket(input, 1, index, depth, face->texture.uv);
         if ((sint32)depth >= 0x38F)
         {
             value = scene_subdiv_read_quad_intensity(&quad_projection);
@@ -4272,6 +4353,7 @@ void scene_subdiv_draw_gouraud_quad(SCENE_SUBDIV_SCRATCH_HEADER *scratch, SCENE_
             continue;
         }
         depth = ((sint32)depth >> 3);
+        hd_mission_capture_subdiv_bucket(input, 0, index, depth, face->texture.uv);
         if ((sint32)depth >= 0x38F)
         {
             value = scene_subdiv_read_quad_intensity(&quad_projection);
@@ -4701,7 +4783,7 @@ static uint32 scene_subdiv_draw_frame(SCENE_SUBDIV_FRAME *frame, const SCENE_SUB
     return 1;
 }
 
-void scene_terrain_draw_tiles(const SCENE_TERRAIN_TILE *records, uint32 tile_count, const TERRAIN_MODEL_TABLE *models, const uint32 origin[3], uint32 *previous, uint32 *current, SCENE_RENDER_STREAM *stream)
+void scene_terrain_draw_tiles(const SCENE_TERRAIN_TILE *records, uint32 tile_count, const TERRAIN_MODEL_TABLE *models, const uint32 origin[3], uint32 *previous, uint32 *current, SCENE_RENDER_STREAM *stream, uint32 palette_pass)
 {
     uint32 *scratch_words = getScratchAddr(0);
     SCENE_SPRITE_SCRATCH *work = (SCENE_SPRITE_SCRATCH *)scratch_words;
@@ -4818,6 +4900,8 @@ void scene_terrain_draw_tiles(const SCENE_TERRAIN_TILE *records, uint32 tile_cou
             SCENE_SUBDIV_SCRATCH_HEADER *scratch = &work->subdivision;
             scratch->vertex_table = value + 4;
             SCENE_SUBDIV_INPUT subdivision = {0};
+            subdivision.palette_pass = palette_pass;
+            subdivision.palette_owner = palette_pass ? tile + 1u : 0u;
             subdivision.vertices = vertices;
             subdivision.vertices.data += 4;
             subdivision.vertices.bytes -= 4;
@@ -4841,10 +4925,10 @@ void scene_geometry_place_tile_view(SCENE_TERRAIN_VIEW *view)
     sint32 first, second;
     FUNCTION_MARKER(0x80061534, "ACE3.BIN");
     value = view->origin[0];
-    base = (uint32)game_runtime.terrain_origin.x;
+    base = (uint32)view->tile_origin_x;
     x = value + 0x8000 + base;
     value = view->origin[2];
-    base = (uint32)game_runtime.terrain_origin.z;
+    base = (uint32)view->tile_origin_z;
     z = value + 0x8000 + base;
     value = (uint32)((sint32)z >> 11) + 128;
     view->tile_base_z = value;
@@ -5056,12 +5140,14 @@ uint32 scene_geometry_draw_terrain(const GAME_SCENE_ASSETS *assets, uint32 order
     tile_count = scene_terrain_collect_tiles(tiles, records, view);
     /* preserve the original packet cursor including the terminal record */
     stream.packet = packet + (tile_count + 1) * 12;
-    vector[0] = (uint32)game_runtime.terrain_origin.x + 31744;
-    vector[2] = (uint32)game_runtime.terrain_origin.z + 31744;
+    vector[0] = (uint32)view->tile_origin_x + 31744;
+    vector[2] = (uint32)view->tile_origin_z + 31744;
     stream.ordering = ordering;
     vector[1] = (uint32)game_runtime.mission_matrices.view.t[1];
+    uint32 palette_pass = hd_mission_capture_terrain(&assets->terrain_models, records, tile_count, vector, (sint32)xport_gte_read_control(27), (sint32)xport_gte_read_control(28));
     game_rotate_vector_current_gte(vector);
-    scene_terrain_draw_tiles(records, tile_count, &assets->terrain_models, vector, previous, current, &stream);
+    scene_terrain_draw_tiles(records, tile_count, &assets->terrain_models, vector, previous, current, &stream, palette_pass);
+    hd_mission_extend_terrain(palette_pass, &assets->terrain_models, tiles, view->origin);
     output = stream.packet;
     draw_mode = mission_packet_span(output, sizeof(*draw_mode));
     draw_mode->tag = (draw_mode->tag & 0xFFFFFFu) | 0x01000000u;
@@ -5093,6 +5179,119 @@ static RESOURCE_ASSET_SOURCE scene_mesh_catalog_vertex_input(const GAME_SCENE_AS
     return scene_mesh_vertex_input(source, address);
 }
 
+static sint32 scene_geometry_is_hd_aircraft(const SCENE_GEOMETRY_DESCRIPTOR *descriptor)
+{
+    /* the original flight trail catalog identifies the primary aircraft kinds */
+    return descriptor->render_slot < MISSION_ACTOR_COUNT &&
+        (uint16)mission_actor_traits(descriptor->render_slot)->kind < 31u;
+}
+
+static void scene_geometry_hd_relative_pose(SCENE_GEOMETRY_COMPOSITE *record, float yaw_divisor)
+{
+    const uint16 *steer = game_runtime.camera_follow.steer;
+    const uint16 *axis = record->effect->axis;
+    const uint16 *offset = game_runtime.camera_shots.offset;
+    const float x = (sint16)steer[0], y = (sint16)steer[1], z = (sint16)steer[2];
+    const float response = fmaxf(0.0f, 1.0f - (fabsf(x) + fabsf(y)) / 1024.0f);
+    const float radians_per_unit = RAD12 / 4.0f;
+    record->relative_angles = (VECTORF){
+        (x - (sint16)axis[1] * response / 16.0f) * radians_per_unit,
+        (y - (sint16)axis[2] * response / yaw_divisor) * radians_per_unit,
+        (z - (sint16)axis[0] * response / 8.0f) * radians_per_unit,
+    };
+    record->relative_offset = (VECTORF){
+        -(sint16)offset[0] / 64.0f,
+        -(sint16)offset[1] / 64.0f,
+        -(sint16)offset[2] / 64.0f,
+    };
+}
+
+static sint32 scene_geometry_legacy_visible(sint32 depth, uint32 radius, uint32 focal, uint32 half_width, uint32 half_height)
+{
+    if (depth < -(sint32)radius)
+        return 0;
+    const uint32 screen = xport_gte_read_data(14);
+    sint32 margin = (sint32)(radius * focal) / (depth > 0 ? depth : 1);
+    if ((sint32)(radius << 4) < margin)
+        margin = (sint32)(radius << 2);
+    return abs((sint16)screen) <= (sint32)(half_width + margin)
+        && abs((sint32)screen >> 16) <= (sint32)(half_height + margin);
+}
+
+void scene_geometry_hd_mesh(const SCENE_GEOMETRY_MESH *input, SCENE_GEOMETRY_MESH *mesh, RESOURCE_ASSET_SOURCE *target)
+{
+    *mesh = *input;
+    if (!input->lod_model_headers)
+        return;
+    const SCENE_MESH_MODEL_HEADER *const *headers = input->lod_model_headers;
+    const RESOURCE_ASSET_SOURCE *sources = input->lod_model_sources;
+    const uint32 count = input->lod_header_count;
+    uint32 animation = input->flags & 4u ? input->parameter >> 12u : 0u;
+    if (animation > 4u)
+        animation = 4u;
+    const uint32 selection = animation * 4u;
+    mesh->level = 2;
+    mesh->model_data = selection < count ? headers[selection] : NULL;
+    mesh->vertices_address = mesh->model_data ? mesh->model_data->vertices[2] : 0u;
+    mesh->model_source = sources && mesh->model_data ? sources[selection] : (RESOURCE_ASSET_SOURCE){0};
+    mesh->vertex_source = scene_mesh_vertex_input(mesh->model_source, mesh->vertices_address);
+    if (!(input->flags & 4u) || animation == 4u || !mesh->vertex_source.data || selection + 4u >= count)
+        return;
+    const SCENE_MESH_MODEL_HEADER *second = headers[selection + 4u];
+    if (second && sources)
+        *target = scene_mesh_vertex_input(sources[selection + 4u], second->vertices[2]);
+}
+
+static void scene_geometry_capture_hd_mesh(const GAME_SCENE_ASSETS *assets, const SCENE_GEOMETRY_DESCRIPTOR *descriptor, uint32 legacy_selection)
+{
+    const uint32 base = (uint32)descriptor->model_index * 4u;
+    if (!assets->model_headers || base >= assets->model_header_count)
+        return;
+    if (descriptor->flags & 4u)
+    {
+        const uint32 animation = descriptor->parameter >> 12u;
+        legacy_selection += (animation > 4u ? 4u : animation) * 4u;
+    }
+    const SCENE_GEOMETRY_MESH mesh = {
+        .flags = descriptor->flags,
+        .parameter = descriptor->parameter,
+        .lod_model_headers = assets->model_headers + base,
+        .lod_model_sources = assets->model_header_sources ? assets->model_header_sources + base : NULL,
+        .lod_header_count = assets->model_header_count - base,
+        .hd_aircraft = scene_geometry_is_hd_aircraft(descriptor),
+        .model_data = legacy_selection < assets->model_header_count ? assets->model_headers[legacy_selection] : NULL,
+        .render_slot = descriptor->render_slot,
+        .world_pose = *descriptor->native_pose,
+    };
+    hd_mission_capture_mesh(&mesh);
+    if (descriptor->style == 1u)
+        hd_mission_capture_mesh_billboard_source(descriptor->render_slot);
+}
+
+static void scene_geometry_capture_hd_sprite(const SCENE_GEOMETRY_SPRITE *input)
+{
+    SCENE_GEOMETRY_SPRITE sprite = *input;
+    RESOURCE_ASSET_SOURCE target = {0};
+    if (sprite.flags & 4u)
+    {
+        sint32 frame = (sint16)sprite.parameter >> 12;
+        frame = frame < 0 ? 0 : frame > 4 ? 4 : frame;
+        if ((uint32)frame >= sprite.lod_header_count)
+            return;
+        const SCENE_SPRITE_MODEL_HEADER *model = sprite.lod_model_headers[frame];
+        sprite.model_data = model ? scene_sprite_model_header(sprite.model_source, model, sizeof(*model)) : NULL;
+        if (frame < 4 && (uint32)(frame + 1) < sprite.lod_header_count)
+        {
+            const SCENE_SPRITE_MODEL_HEADER *next = sprite.lod_model_headers[frame + 1];
+            if (next)
+            {
+                next = scene_sprite_model_header(sprite.model_source, next, sizeof(*next));
+                target = scene_sprite_vertex_input(&sprite, next->vertices);
+            }
+        }
+    }
+    hd_mission_capture_sprite(&sprite, &target);
+}
 void scene_geometry_prepare_aircraft(const GAME_SCENE_ASSETS *assets, const SCENE_GEOMETRY_DESCRIPTOR *native_entries, SCENE_GEOMETRY_MESH *native_meshes, const SCENE_GEOMETRY_COMPOSITE_BUFFER *native_animated, const SCENE_GEOMETRY_COMPOSITE_BUFFER *native_fixed, SCENE_GEOMETRY_SPRITE *native_sprites)
 {
     FLIGHT_CONTROL *smooth;
@@ -5102,13 +5301,13 @@ void scene_geometry_prepare_aircraft(const GAME_SCENE_ASSETS *assets, const SCEN
     uint32 animated_index = 0, fixed_index = 0;
     SCENE_GEOMETRY_ROTATION *rotation_output;
     uint32 focal, range, half_width, half_height, x, y, z, distance, selection, level, vertices;
-    uint32 a, b, c, d, value, radius, depth, screen, screen_x, screen_y, margin, index, column, kind;
+    uint32 a, b, c, d, value, radius, depth, index, column, kind;
     FUNCTION_MARKER(0x80107518, "ACE3.BIN");
     focal = ((sint16)game_runtime.camera_proj.distance);
     range = focal * 12;
     a = game_runtime.camera_proj.size[0];
     b = game_runtime.camera_proj.size[1];
-    half_width = ((sint32)(a << 16) >> 17);
+    half_width = hd_mission_candidate_width((uint16)a, game_runtime.camera_proj.size[1]) / 2u;
     half_height = ((sint32)(b << 16) >> 17);
     while (native_entries->model_index != 255)
     {
@@ -5125,16 +5324,27 @@ void scene_geometry_prepare_aircraft(const GAME_SCENE_ASSETS *assets, const SCEN
         b = (sint32)y < 0 ? 0 - y : y;
         c = (sint32)z < 0 ? 0 - z : z;
         distance = a + b + c;
-        if ((sint32)distance > 0x2C000 || (native_entries->kind & 15) == 0)
+        if ((native_entries->kind & 15) == 0)
             goto next_aircraft_geometry;
+        const sint32 legacy_in_range = distance <= 0x2C000;
         selection = (uint32)native_entries->model_index * 4;
         smooth = &flight_control;
-        if ((sint32)(range << 2) < (sint32)distance)
+        if (legacy_in_range && (sint32)(range << 2) < (sint32)distance)
             selection += 2;
-        else if ((sint32)(range << 1) < (sint32)distance)
+        else if (legacy_in_range && (sint32)(range << 1) < (sint32)distance)
             ++selection;
+        if (native_entries->kind & 9)
+        {
+            scene_geometry_capture_hd_mesh(assets, native_entries, selection);
+            if (!legacy_in_range)
+                goto next_aircraft_geometry;
+        }
         if (!assets->model_headers || selection >= assets->model_header_count || !assets->model_headers[selection])
+        {
+            if (!legacy_in_range)
+                goto next_aircraft_geometry;
             abort();
+        }
         const SCENE_MESH_MODEL_HEADER *mesh_model = assets->model_headers[selection];
         if ((sint32)range < (sint32)distance)
         {
@@ -5166,6 +5376,8 @@ void scene_geometry_prepare_aircraft(const GAME_SCENE_ASSETS *assets, const SCEN
             native_meshes->parameter = (uint16)value;
             native_meshes->level = level;
             native_meshes->model_data = mesh_model;
+            native_meshes->render_slot = native_entries->render_slot;
+            native_meshes->world_pose = *native_entries->native_pose;
             native_meshes->vertices_address = vertices;
             native_meshes->vertex_source = scene_mesh_catalog_vertex_input(assets, selection, mesh_model, vertices, &native_meshes->model_source);
             native_meshes->callback = 0;
@@ -5230,6 +5442,11 @@ void scene_geometry_prepare_aircraft(const GAME_SCENE_ASSETS *assets, const SCEN
             for (uint32 mesh_index = 0; mesh_index < 5; ++mesh_index)
                 output->vertex_sources[mesh_index] = scene_mesh_vertex_input(output->model_source, output->vertices_address[mesh_index]);
             output->level = level;
+            output->world_pose = *native_entries->native_pose;
+            output->render_slot = native_entries->render_slot;
+            output->view_relative = (kind & 2) && native_entries->selected;
+            if (output->view_relative)
+                scene_geometry_hd_relative_pose(output, 32.0f);
             a = xport_gte_read_data(25);
             output->translation.word[0] = a;
             b = xport_gte_read_data(26);
@@ -5237,30 +5454,22 @@ void scene_geometry_prepare_aircraft(const GAME_SCENE_ASSETS *assets, const SCEN
             c = xport_gte_read_data(27);
             output->translation.word[2] = c;
         }
+        const sint32 gpu_aircraft = xport_hd && (native_entries->kind & 6u || scene_geometry_is_hd_aircraft(native_entries));
         depth = ((sint32)xport_gte_read_data(27) >> level);
         value = (uint32)mesh_model->radius;
         radius = ((sint32)value >> (2 - level));
-        if ((sint32)depth < (sint32)(0 - radius))
-            goto next_aircraft_geometry;
-        screen = xport_gte_read_data(14);
-        kind = native_entries->kind;
-        if (kind & 2)
-            animated_record->depth = depth;
-        else if (kind & 4)
-            fixed_record->depth = depth;
-        if ((sint32)depth <= 0)
-            depth = 1;
-        margin = ((sint32)(radius * focal) / (sint32)depth);
-        screen_x = (sint16)screen;
-        screen_y = ((sint32)screen >> 16);
-        if ((sint32)(radius << 4) < (sint32)margin)
-            margin = radius << 2;
-        value = (sint32)screen_x < 0 ? 0 - screen_x : screen_x;
-        if ((sint32)(half_width + margin) < (sint32)value)
-            goto next_aircraft_geometry;
-        value = (sint32)screen_y < 0 ? 0 - screen_y : screen_y;
-        if ((sint32)(half_height + margin) < (sint32)value)
-            goto next_aircraft_geometry;
+        const sint32 legacy_visible = legacy_in_range && (gpu_aircraft || scene_geometry_legacy_visible((sint32)depth, radius, focal, half_width, half_height));
+        if (kind & 9)
+        {
+            if (!legacy_visible)
+                goto next_aircraft_geometry;
+        }
+        else
+        {
+            output = kind & 2 ? animated_record : fixed_record;
+            output->depth = legacy_visible ? depth : 0u;
+            output->hd_only = !legacy_visible;
+        }
         rotation_build(&matrix, native_entries->native_pose->angles);
 
         kind = native_entries->kind;
@@ -5567,6 +5776,61 @@ static void scene_terrain_split_quad(TERRAIN_CORNERS *corners, TERRAIN_VERTEX *p
     return;
 }
 
+static void scene_terrain_capture_hd_far(void)
+{
+    static const sint32 height[3] = {-3072, -2816, -2048};
+    const uint32 uv[3] = {(TERRAIN_CLUT << 16) | 0x8000u, (TERRAIN_TPAGE << 16) | 0x803Fu, 0xBF3FBF00u};
+    uint32 palette[16];
+    if (!hd_mission_begin_far_terrain())
+        return;
+    palette[15] = 0x3CA6C8C5;
+    for (uint32 index = 0; index < 15; ++index)
+    {
+        uint32 color = 0x3C000000;
+        static const sint32 base[3] = {0x81, 0x90, 0x72};
+        static const sint32 far[3] = {0xC50, 0xC80, 0xA60};
+        for (uint32 channel = 0; channel < 3; ++channel)
+        {
+            const float amount = (float)(index * 273u) / 4096.0f;
+            const uint32 shade = (uint32)(base[channel] + amount * (far[channel] / 16.0f - base[channel]));
+            color |= shade << (8u * channel);
+        }
+        palette[index] = color;
+    }
+    for (sint32 row = 85; row < 163; ++row)
+    {
+        const sint32 row_height[2] = {row == 85 ? 2 : row == 86 || row == 162 ? 1 : 0,
+                                      row == 162 ? 2 : row == 85 || row == 161 ? 1 : 0};
+        const sint32 first = row_height[0] || row_height[1] ? 63 : 61;
+        const sint32 last = first == 63 ? 137 : 139;
+        for (sint32 column = first; column < last; ++column)
+        {
+            const sint32 column_height[2] = {column == 61 ? 2 : column == 62 || column == 138 ? 1 : 0,
+                                            column == 138 ? 2 : column == 61 || column == 137 ? 1 : 0};
+            VECTORF corners[4];
+            uint32 colors[4];
+            float coverage[4];
+            for (uint32 i = 0; i < 4; ++i)
+            {
+                const uint32 x = i & 1u, z = i >> 1u;
+                const sint32 y = row_height[z] + column_height[x];
+                const uint32 pattern = (uint32)(column - 4) + x;
+                const uint32 *mask = terrain_row_masks[(row + z - 6) & 15];
+                colors[i] = palette[y == 2 ? 15 : ((mask[(pattern >> 3) & 1] >> ((pattern & 7u) * 4u)) & 15u)];
+                corners[i] = (VECTORF){(column + (sint32)x - 128) * 2048.0f, (float)height[y],
+                                      (row + (sint32)z - 128) * 2048.0f};
+                const sint32 map_x = column + (sint32)x, map_z = row + (sint32)z;
+                const sint32 inset = map_z <= 87 || map_z >= 161 ? 2 : 0;
+                const float edge = fminf(fminf((float)(map_z - 85), (float)(163 - map_z)),
+                                          fminf((float)(map_x - 61 - inset), (float)(139 - inset - map_x)));
+                coverage[i] = fmaxf(0.0f, fminf(1.0f, edge * 0.5f));
+            }
+            hd_mission_capture_far_terrain(corners, colors, uv, coverage);
+        }
+    }
+    hd_mission_end_far_terrain();
+}
+
 uint32 scene_geometry_draw_terrain_mode_two(const SCENE_TERRAIN_VIEW *view, uint32 ordering, uint32 packet)
 {
     uint32 *ordering_word;
@@ -5632,9 +5896,10 @@ uint32 scene_geometry_draw_terrain_mode_two(const SCENE_TERRAIN_VIEW *view, uint
         scan.palette[index] = xport_gte_read_data(22);
         index += 1;
     } while (index < 15);
-    xport_gte_write_control(21, 0x1D0);
-    xport_gte_write_control(22, 0x390);
-    xport_gte_write_control(23, 0x210);
+    const uint32 depth_cue_color[3] = {0x1D0, 0x390, 0x210};
+    for (index = 0; index < 3; ++index)
+        xport_gte_write_control(21 + index, depth_cue_color[index]);
+    hd_mission_set_far_terrain_cue((sint32)xport_gte_read_control(27), (sint32)xport_gte_read_control(28), depth_cue_color);
     row = (sint16)scan.first_row;
     value = scan.row_limit;
     scan.row_index = 0;
@@ -6179,6 +6444,8 @@ void scene_geometry_render_mission_terrain(void)
     ordering += 16380;
     if (kind == 2)
     {
+        if ((game_runtime.mission_control.flags & 0x108) == 0x100)
+            scene_geometry_build_plane_view(game_runtime.camera_view.pose.position, angles, game_runtime.camera_proj.size, &geometry);
         packet = game_runtime.mission_control.packet_cur;
         result = scene_geometry_draw_mode_two_pass(&geometry, ordering, packet);
     }
@@ -6221,6 +6488,7 @@ void scene_geometry_prepare_capture_textures(uint32 colors, MISSION_TERRAIN_CAPT
     FUNCTION_MARKER(0x8005EBB8, "ACE3.BIN");
     DrawSync(0);
     result = game_capture_image(capture_rectangle, capture, sizeof(capture));
+    hd_mission_set_fog_palette(result == 0xFFFFFFFF ? NULL : capture);
     if (result == 0xFFFFFFFF)
     {
 #ifndef NDEBUG
@@ -6457,6 +6725,7 @@ void scene_geometry_intersect_plane_view(const uint16 viewport_size[2], const ui
     uint32 projection, value, a, b, width, height, numerator, flags, selected, below, full, count, minimum, maximum, opposite, plane_kind, i, j, candidate, index, result, minimum_x, minimum_z;
     FUNCTION_MARKER(0x8005F90C, "ACE3.BIN");
     view->vertex_count = 0;
+    view->tile_origin_x = view->tile_origin_z = 0;
     projection = geom_get_screen();
     value = viewport_size[0];
     width = (sint32)(value << 16) >> 17;
@@ -6808,8 +7077,8 @@ void scene_geometry_intersect_plane_view(const uint16 viewport_size[2], const ui
             count = view->vertex_count;
             result = (sint32)index < (sint32)count;
         } while (result != 0);
-    game_runtime.terrain_origin.x = (sint32)(minimum_x);
-    game_runtime.terrain_origin.z = (sint32)(minimum_z);
+    view->tile_origin_x = (sint32)minimum_x;
+    view->tile_origin_z = (sint32)minimum_z;
     {
         (void)(uint32)(result);
         return;
@@ -7053,6 +7322,7 @@ uint32 scene_geometry_draw_capture_records(uint32 ordering, uint32 packet, const
     blue <<= 4;
     if (count == 0)
         return packet;
+    hd_mission_use_depth_palette(0);
     for (i = 0; i < count; ++i)
     {
         value = (sint16)records[i].sample;
@@ -7080,6 +7350,7 @@ uint32 scene_geometry_draw_capture_records(uint32 ordering, uint32 packet, const
         x = (texture & 15) + 320;
         y = ((sint32)(texture << 16) >> 20) + 256;
         color = xport_gte_read_data(22);
+        hd_mission_animate_fog_palette(x, y, color, flag);
         xport_gte_write_control(21, red);
         xport_gte_write_control(22, green);
         xport_gte_write_control(23, blue);
@@ -7306,6 +7577,7 @@ uint32 scene_geometry_draw_mode_two_pass(const SCENE_TERRAIN_VIEW *view, uint32 
     uint32 result;
     FUNCTION_MARKER(0x8009754C, "ACE3.BIN");
     result = scene_geometry_draw_terrain_mode_two(view, ordering, packet);
+    scene_terrain_capture_hd_far();
     return scene_light_draw_horizon_pass(ordering, result);
 }
 
@@ -7337,13 +7609,13 @@ void scene_geometry_prepare_models(const GAME_SCENE_ASSETS *assets, const SCENE_
     uint16 angles[3];
     SCENE_GEOMETRY_COMPOSITE *output, *animated_record = animated->records, *fixed_record = fixed->records;
     uint32 animated_index = 0, fixed_index = 0;
-    uint32 focal, range, half_width, half_height, dx, dy, dz, x, y, z, distance, selection, level, vertices, a, b, c, d, e, value, radius, depth, screen, screen_x, screen_y, margin, i, kind;
+    uint32 focal, range, half_width, half_height, dx, dy, dz, x, y, z, distance, selection, level, vertices, a, b, c, d, e, value, radius, depth, i, kind;
     FUNCTION_MARKER(0x80067494, "ACE3.BIN");
     focal = ((sint16)game_runtime.camera_proj.distance);
     range = focal * 12;
     a = game_runtime.camera_proj.size[0];
     b = game_runtime.camera_proj.size[1];
-    half_width = (sint32)(a << 16) >> 17;
+    half_width = hd_mission_candidate_width((uint16)a, game_runtime.camera_proj.size[1]) / 2u;
     half_height = (sint32)(b << 16) >> 17;
     while (descriptors->model_index != 255)
     {
@@ -7363,18 +7635,27 @@ void scene_geometry_prepare_models(const GAME_SCENE_ASSETS *assets, const SCENE_
         b = (sint32)y < 0 ? 0 - y : y;
         c = (sint32)z < 0 ? 0 - z : z;
         distance = a + b + c;
-        if ((sint32)distance > 139288)
-            goto next_geometry_67494;
+        const sint32 legacy_in_range = distance <= 139288;
         if ((descriptors->kind & 15) != 0)
         {
             selection = descriptors->model_index << 2;
             smooth = &flight_control;
-            if ((sint32)(range << 2) < (sint32)distance)
+            if (legacy_in_range && (sint32)(range << 2) < (sint32)distance)
                 selection += 2;
-            else if ((sint32)(range << 1) < (sint32)distance)
+            else if (legacy_in_range && (sint32)(range << 1) < (sint32)distance)
                 ++selection;
+            if (descriptors->kind & 9)
+            {
+                scene_geometry_capture_hd_mesh(assets, descriptors, selection);
+                if (!legacy_in_range)
+                    goto next_geometry_67494;
+            }
             if (!assets->model_headers || selection >= assets->model_header_count || !assets->model_headers[selection])
+            {
+                if (!legacy_in_range)
+                    goto next_geometry_67494;
                 abort();
+            }
             const SCENE_MESH_MODEL_HEADER *mesh_model = assets->model_headers[selection];
             if ((sint32)range < (sint32)distance)
             {
@@ -7414,6 +7695,8 @@ void scene_geometry_prepare_models(const GAME_SCENE_ASSETS *assets, const SCENE_
                 meshes->parameter = (uint16)value;
                 meshes->level = level;
                 meshes->model_data = mesh_model;
+                meshes->render_slot = descriptors->render_slot;
+                meshes->world_pose = *descriptors->native_pose;
                 meshes->vertices_address = vertices;
                 meshes->vertex_source = scene_mesh_catalog_vertex_input(assets, selection, mesh_model, vertices, &meshes->model_source);
                 meshes->lod_model_headers = assets->model_headers && selection < assets->model_header_count ? assets->model_headers + selection : NULL;
@@ -7441,6 +7724,11 @@ void scene_geometry_prepare_models(const GAME_SCENE_ASSETS *assets, const SCENE_
             }
             if ((descriptors->kind & 9) == 0)
             {
+                output->world_pose = *descriptors->native_pose;
+                output->render_slot = descriptors->render_slot;
+                output->view_relative = (descriptors->kind & 2) && descriptors->selected;
+                if (output->view_relative)
+                    scene_geometry_hd_relative_pose(output, 64.0f);
                 output->model_source = assets->aircraft_model_source;
                 const SCENE_MESH_MODEL_HEADER *const *composite_headers = scene_aircraft_composite_headers(assets);
                 for (i = 0; i < 2; ++i)
@@ -7487,30 +7775,22 @@ void scene_geometry_prepare_models(const GAME_SCENE_ASSETS *assets, const SCENE_
                 c = xport_gte_read_data(27);
                 output->translation.word[2] = c;
             }
+            const sint32 gpu_aircraft = xport_hd && (descriptors->kind & 6u || scene_geometry_is_hd_aircraft(descriptors));
             depth = (sint32)xport_gte_read_data(27) >> level;
             value = (uint32)mesh_model->radius;
             radius = (sint32)value >> (2 - level);
-            if ((sint32)depth < (sint32)(0 - radius))
-                goto next_geometry_67494;
-            screen = xport_gte_read_data(14);
+            const sint32 legacy_visible = legacy_in_range && (gpu_aircraft || scene_geometry_legacy_visible((sint32)depth, radius, focal, half_width, half_height));
             kind = descriptors->kind;
-            if ((kind & 2) != 0)
-                animated_record->depth = depth;
-            else if ((kind & 4) != 0)
-                fixed_record->depth = depth;
-            if ((sint32)depth <= 0)
-                depth = 1;
-            margin = (sint32)(radius * focal) / (sint32)depth;
-            screen_x = (sint16)screen;
-            screen_y = (sint32)screen >> 16;
-            if ((sint32)(radius << 4) < (sint32)margin)
-                margin = radius << 2;
-            value = (sint32)screen_x < 0 ? 0 - screen_x : screen_x;
-            if ((sint32)(half_width + margin) < (sint32)value)
-                goto next_geometry_67494;
-            value = (sint32)screen_y < 0 ? 0 - screen_y : screen_y;
-            if ((sint32)(half_height + margin) < (sint32)value)
-                goto next_geometry_67494;
+            if (kind & 9)
+            {
+                if (!legacy_visible)
+                    goto next_geometry_67494;
+            }
+            else
+            {
+                output->depth = legacy_visible ? depth : 0u;
+                output->hd_only = !legacy_visible;
+            }
             rotation_build(&matrix, descriptors->native_pose->angles);
 
             kind = descriptors->kind;
@@ -7610,6 +7890,30 @@ void scene_geometry_prepare_models(const GAME_SCENE_ASSETS *assets, const SCENE_
         }
         else
         {
+            sprites->flags = descriptors->flags;
+            sprites->parameter = descriptors->parameter;
+            kind = descriptors->model_index;
+            if (!assets->animated_headers || kind >= assets->animated_header_count)
+            {
+                if (!legacy_in_range)
+                    goto next_geometry_67494;
+                abort();
+            }
+            sprites->lod_model_headers = assets->animated_headers + kind;
+            sprites->lod_header_count = assets->animated_header_count - kind;
+            sprites->model_source = assets->animated_model_source;
+            sprites->vertex_source = (RESOURCE_ASSET_SOURCE){0};
+            const SCENE_SPRITE_MODEL_HEADER *sprite_header = sprites->lod_model_headers[0];
+            if (!sprite_header && !legacy_in_range)
+                goto next_geometry_67494;
+            const SCENE_SPRITE_MODEL_HEADER *sprite_model = scene_sprite_model_header(sprites->model_source, sprite_header, sizeof(*sprite_model));
+            sprites->model_data = sprite_header ? sprite_model : NULL;
+            sprites->render_slot = descriptors->render_slot;
+            sprites->world_pose = (NATIVE_POSE){0};
+            memcpy(sprites->world_pose.position, descriptors->native_pose->position, sizeof(sprites->world_pose.position));
+            scene_geometry_capture_hd_sprite(sprites);
+            if (!legacy_in_range)
+                goto next_geometry_67494;
             x = (sint32)dx >> 12;
             y = (sint32)dy >> 12;
             z = (sint32)dz >> 12;
@@ -7626,17 +7930,6 @@ void scene_geometry_prepare_models(const GAME_SCENE_ASSETS *assets, const SCENE_
             xport_gte_write_data(0, (x & 0xFFFF) | (y << 16));
             xport_gte_write_data(1, z);
             xport_gte_execute(0x180001);
-            sprites->flags = descriptors->flags;
-            value = descriptors->parameter;
-            sprites->parameter = (uint16)value;
-            kind = descriptors->model_index;
-            if (!assets->animated_headers || kind >= assets->animated_header_count)
-                abort();
-            sprites->lod_model_headers = assets->animated_headers + kind;
-            sprites->lod_header_count = assets->animated_header_count - kind;
-            sprites->model_source = assets->animated_model_source;
-            sprites->vertex_source = (RESOURCE_ASSET_SOURCE){0};
-            const SCENE_SPRITE_MODEL_HEADER *sprite_header = sprites->lod_model_headers[0];
             x = xport_gte_read_data(25);
             y = xport_gte_read_data(26);
             z = xport_gte_read_data(27);
@@ -7644,24 +7937,8 @@ void scene_geometry_prepare_models(const GAME_SCENE_ASSETS *assets, const SCENE_
             sprites->y = (sint16)y;
             sprites->z = (sint16)z;
             depth = xport_gte_read_data(27);
-            const SCENE_SPRITE_MODEL_HEADER *sprite_model = scene_sprite_model_header(sprites->model_source, sprite_header, sizeof(*sprite_model));
-            sprites->model_data = sprite_header ? sprite_model : NULL;
             radius = sprite_model->radius;
-            if ((sint32)depth < (sint32)(0 - radius))
-                goto next_geometry_67494;
-            screen = xport_gte_read_data(14);
-            if ((sint32)depth <= 0)
-                depth = 1;
-            margin = (sint32)(radius * focal) / (sint32)depth;
-            screen_x = (sint16)screen;
-            screen_y = (sint32)screen >> 16;
-            if ((sint32)(radius << 4) < (sint32)margin)
-                margin = radius << 2;
-            value = (sint32)screen_x < 0 ? 0 - screen_x : screen_x;
-            if ((sint32)(half_width + margin) < (sint32)value)
-                goto next_geometry_67494;
-            value = (sint32)screen_y < 0 ? 0 - screen_y : screen_y;
-            if ((sint32)(half_height + margin) < (sint32)value)
+            if (!scene_geometry_legacy_visible((sint32)depth, radius, focal, half_width, half_height))
                 goto next_geometry_67494;
             ++sprites;
         }
@@ -7738,6 +8015,7 @@ void scene_geometry_emit_mesh_triangles(const SCENE_MESH_CONTEXT *context, SCENE
                 ot_entry = (uint32 *)mission_ot_span(ot, sizeof(*ot_entry));
                 poly->tag = *ot_entry | 0x9000000;
                 *ot_entry = packet & 0xFFFFFF;
+                hd_mission_capture_mesh_bucket(context->render_slot, 3, (uint32)i, (uint32)(distance >> 3), face->uv);
                 value0 = face->color[0];
                 value1 = face->uv[0];
                 value2 = face->color[1];
@@ -7818,6 +8096,7 @@ void scene_geometry_emit_mesh_quads(const SCENE_MESH_CONTEXT *context, SCENE_REN
             ot_entry = (uint32 *)mission_ot_span(ot, sizeof(*ot_entry));
             poly->tag = *ot_entry | 0xC000000;
             *ot_entry = packet & 0xFFFFFF;
+            hd_mission_capture_mesh_bucket(context->render_slot, 4, (uint32)i, (uint32)(distance >> 3), face->uv);
             value0 = face->color[0];
             value1 = face->uv[0];
             poly->p[0].xy.xy = first_xy;

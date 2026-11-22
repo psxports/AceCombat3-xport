@@ -1,12 +1,18 @@
 #include "game_functions.h"
+#include "hd.h"
 
-enum { PARTICLE_PROJECTED_LISTS = 6, PARTICLE_PROJECTED_RECORDS = PARTICLE_CAPACITY + 1 };
+enum
+{
+    PARTICLE_PROJECTED_LISTS = 6,
+    PARTICLE_PROJECTED_RECORDS = PARTICLE_CAPACITY + 1
+};
 
 typedef struct
 {
     uint32 xy[2];
     uint16 depth[2];
     uint32 lifetime;
+    uint32 slot;
 } PARTICLE_PROJECTED_SEGMENT;
 
 PARTICLE_POOL particles;
@@ -83,7 +89,6 @@ void particle_expire(uint32 index)
 {
     FUNCTION_MARKER(0x8006C99C, "ACE3.BIN");
     particles.slot[index].lifetime = 0;
-
 }
 
 static void particle_project_segments(PARTICLE_PROJECTED_SEGMENT outputs[PARTICLE_PROJECTED_LISTS][PARTICLE_PROJECTED_RECORDS])
@@ -111,6 +116,20 @@ static void particle_project_segments(PARTICLE_PROJECTED_SEGMENT outputs[PARTICL
             if ((mask & (1u << bit)) == 0)
                 continue;
             record = particles.slot + group + bit;
+            flags = record->flags;
+            if ((flags & 0x10) != 0)
+                list = 0;
+            else if ((flags & 0x20) != 0)
+                list = 1;
+            else if ((flags & 0x40) != 0)
+                list = 2;
+            else if ((flags & 0x80) != 0)
+                list = 3;
+            else if ((flags & 0x100) != 0)
+                list = 4;
+            else
+                list = 5;
+            hd_mission_capture_particle(group + bit, list);
             a = record->position[0];
             b = record->position[1];
             x = (sint32)(a - camera_x) >> 12;
@@ -158,19 +177,6 @@ static void particle_project_segments(PARTICLE_PROJECTED_SEGMENT outputs[PARTICL
             xport_gte_write_data(2, (x & 0xFFFF) | (y << 16));
             xport_gte_write_data(3, z);
             xport_gte_execute(0x280030);
-            flags = record->flags;
-            if ((flags & 0x10) != 0)
-                list = 0;
-            else if ((flags & 0x20) != 0)
-                list = 1;
-            else if ((flags & 0x40) != 0)
-                list = 2;
-            else if ((flags & 0x80) != 0)
-                list = 3;
-            else if ((flags & 0x100) != 0)
-                list = 4;
-            else
-                list = 5;
             target = &outputs[list][counts[list]];
             ++counts[list];
             tag = record->lifetime;
@@ -190,6 +196,7 @@ static void particle_project_segments(PARTICLE_PROJECTED_SEGMENT outputs[PARTICL
             target->xy[1] = x;
             target->depth[1] = (uint16)depth;
             target->lifetime = tag;
+            target->slot = group + bit;
         }
     }
     for (i = 0; i < 6; ++i)
@@ -645,6 +652,7 @@ void particle_initialize(uint32 index, uint32 mode, const NATIVE_POSE *native_po
     uint32 *address;
     uint32 flags, a, b, c, transformed[3], value;
     FUNCTION_MARKER(0x8006C760, "ACE3.BIN");
+    hd_mission_forget_particle(index);
     address = particles.live + (uint32)((sint32)index >> 5);
     flags = *address;
     *address = flags | ((uint32)1 << (index & 31));
@@ -727,15 +735,13 @@ void particle_initialize(uint32 index, uint32 mode, const NATIVE_POSE *native_po
     slot->velocity[1] = (uint32)(value);
     value = (native_vector[2]);
     slot->velocity[2] = (uint32)(value);
-    { (void)(uint32)(value); return; }
+    {
+        (void)(uint32)(value);
+        return;
+    }
 }
 
-
-typedef char particle_packet_layout_check[
-    sizeof(LINE_G2) == 20 && offsetof(LINE_G2, p) == 4 && sizeof(POINT_C) == 8 &&
-    offsetof(POINT_C, xy) == 4 && sizeof(RGBC) == 4 &&
-    sizeof(POLY_FT4) == 40 && offsetof(POLY_FT4, rgbc) == 4 && offsetof(POLY_FT4, p) == 8 &&
-    sizeof(POINT_T) == 8 && offsetof(POINT_T, uv) == 4 && offsetof(POINT_T, attr) == 6 ? 1 : -1];
+typedef char particle_packet_layout_check[sizeof(LINE_G2) == 20 && offsetof(LINE_G2, p) == 4 && sizeof(POINT_C) == 8 && offsetof(POINT_C, xy) == 4 && sizeof(RGBC) == 4 && sizeof(POLY_FT4) == 40 && offsetof(POLY_FT4, rgbc) == 4 && offsetof(POLY_FT4, p) == 8 && sizeof(POINT_T) == 8 && offsetof(POINT_T, uv) == 4 && offsetof(POINT_T, attr) == 6 ? 1 : -1];
 
 static uint32 particle_draw_lines(uint32 ordering, uint32 packet, const PARTICLE_PROJECTED_SEGMENT *segments)
 {
@@ -799,7 +805,6 @@ static uint32 particle_draw_lines(uint32 ordering, uint32 packet, const PARTICLE
     } while ((sint32)count >= 0);
     return packet;
 }
-
 
 static uint32 particle_draw_ribbons_variant_1(uint32 ordering, uint32 packet, const PARTICLE_PROJECTED_SEGMENT *segments)
 {
@@ -905,7 +910,6 @@ static uint32 particle_draw_ribbons_variant_1(uint32 ordering, uint32 packet, co
     return packet;
 }
 
-
 static uint32 particle_draw_ribbons_variant_2(uint32 ordering, uint32 packet, const PARTICLE_PROJECTED_SEGMENT *segments)
 {
     uint32 *gpu_word;
@@ -1010,7 +1014,6 @@ static uint32 particle_draw_ribbons_variant_2(uint32 ordering, uint32 packet, co
     return packet;
 }
 
-
 static uint32 particle_draw_endpoint_sprites(uint32 ordering, uint32 packet, const PARTICLE_PROJECTED_SEGMENT *segments)
 {
     uint32 *gpu_word;
@@ -1087,7 +1090,6 @@ static uint32 particle_draw_endpoint_sprites(uint32 ordering, uint32 packet, con
     } while ((sint32)tag >= 0);
     return packet;
 }
-
 
 static uint32 particle_draw_ribbons_variant_3(uint32 ordering, uint32 packet, const PARTICLE_PROJECTED_SEGMENT *segments)
 {
@@ -1193,19 +1195,20 @@ static uint32 particle_draw_ribbons_variant_3(uint32 ordering, uint32 packet, co
     return packet;
 }
 
-
 uint32 particle_draw_segments(uint32 ordering, uint32 packet)
 {
     PARTICLE_PROJECTED_SEGMENT records[PARTICLE_PROJECTED_LISTS][PARTICLE_PROJECTED_RECORDS];
+    uint32 first = packet;
     FUNCTION_MARKER(0x8006C5EC, "ACE3.BIN");
     particle_project_segments(records);
     packet = particle_draw_lines(ordering, packet, records[0]);
     packet = particle_draw_ribbons_variant_1(ordering, packet, records[1]);
     packet = particle_draw_ribbons_variant_2(ordering, packet, records[2]);
     packet = particle_draw_endpoint_sprites(ordering, packet, records[3]);
-    return particle_draw_ribbons_variant_3(ordering, packet, records[5]);
+    packet = particle_draw_ribbons_variant_3(ordering, packet, records[5]);
+    hd_mission_set_particle_packets(first, packet, game_runtime.mission_view.center);
+    return packet;
 }
-
 
 void particle_draw_frame(void)
 {
@@ -1231,12 +1234,17 @@ void particle_draw_frame(void)
     packet = game_runtime.mission_control.packet_cur;
     packet = particle_draw_segments(ot + 4, packet);
     game_runtime.mission_control.packet_cur = (uint32)(packet);
-    { (void)(uint32)(packet); return; }
+    {
+        (void)(uint32)(packet);
+        return;
+    }
 }
-
 
 void particle_update_simple(void)
 {
     FUNCTION_MARKER(0x8006CB10, "ACE3.BIN");
-    { (void)(particle_tick_simple()); return; }
+    {
+        (void)(particle_tick_simple());
+        return;
+    }
 }

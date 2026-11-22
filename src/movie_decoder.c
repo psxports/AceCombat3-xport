@@ -2,9 +2,23 @@
 #include <string.h>
 
 #include "game_functions.h"
+#include "hd.h"
 #include "psx_mdec.h"
 
 static void movie_present_play(void);
+
+static void scene_movie_begin_packets(void)
+{
+    ClearOTagR(scene_movie.ot_native, 5);
+    scene_movie.ot_native[0] = *game_runtime.frame_packets.last_tag & 0x00ffffffu;
+}
+
+static void scene_movie_submit_packets(void)
+{
+    /* submit after the draw environment clears the movie page */
+    uint32 *head = game_runtime.frame_packets.last_tag;
+    *head = (*head & 0xff000000u) | gpu_packet_link((uintptr_t)(scene_movie.ot_native + 4));
+}
 
 static void overlay_movie_stream_complete(void);
 
@@ -370,7 +384,6 @@ static void scene_movie_queue_stream(uint32 id, RESOURCE_STREAM_BUFFER destinati
 static void scene_movie_complete_stream(void);
 static void scene_movie_reset_queue(void);
 static void scene_movie_stream_idle(void);
-static uint32 scene_movie_wait_frame(uint32 nonblocking);
 
 typedef struct
 {
@@ -634,7 +647,7 @@ static uint32 scene_movie_update_phase(void)
             if (value == 0)
             {
                 game_runtime.display_buffer = 0;
-                if (scene_movie_wait_frame(1) != 0)
+                if (scene_texture_decode_frame() != 0)
                 {
                     scene_movie.phase = (uint32)(2);
                 }
@@ -678,7 +691,7 @@ static uint32 scene_movie_update_phase(void)
             rectangle.x = 0;
             rectangle.y = 0;
             rectangle.h = 480;
-            ClearImage(&rectangle, 0, 0, 0);
+            hd_ui_clear_display(&rectangle, 0);
             value = game_runtime.display_buffer;
             if (value == 0)
             {
@@ -690,7 +703,7 @@ static uint32 scene_movie_update_phase(void)
             rectangle.x = 0;
             rectangle.y = 0;
             rectangle.h = 480;
-            ClearImage(&rectangle, 0, 0, 0);
+            hd_ui_clear_display(&rectangle, 0);
             scene_movie.phase = (uint32)(5);
             break;
         case 5:
@@ -768,7 +781,7 @@ static void scene_movie_begin_mission(void)
     clear.y = 0;
     clear.w = 320;
     clear.h = 496;
-    ClearImage(&clear, 0, 0, 0);
+    hd_ui_clear_display(&clear, 0);
     DrawSync(0);
     enabled = game_runtime.options.captions;
     flags = game_runtime.playback.caption_gate;
@@ -823,9 +836,9 @@ static void scene_movie_end_mission(void)
     clear.x = 0;
     clear.y = 0;
     clear.h = 480;
-    ClearImage(&clear, 0, 0, 0);
+    hd_ui_clear_display(&clear, 0);
     clear = movie_strip_capture_rect;
-    LoadImagePSX(&clear, scene_movie_capture.strip_valid ? scene_movie_capture.strip : NULL);
+    hd_ui_restore_display_strip(&clear, scene_movie_capture.strip_valid ? scene_movie_capture.strip : NULL);
     clear = movie_backdrop_capture_rect;
     LoadImagePSX(&clear, scene_movie_capture.backdrop_valid ? scene_movie_capture.backdrop : NULL);
     enabled = movie_captions.secondary_enabled;
@@ -860,7 +873,7 @@ void scene_movie_update_mission(void)
     scene_movie.packet_cursor = (uint32)(packet);
     scene_movie.packet_begin = packet;
     scene_movie.packet_native = scene_movie.packet_data[buffer];
-    ClearOTagR(scene_movie.ot_native, 5);
+    scene_movie_begin_packets();
     if (scene_movie_update_phase() != 0)
     {
         context = game_runtime.mission_control.argument;
@@ -876,8 +889,7 @@ void scene_movie_update_mission(void)
         result = subtitles_draw(ordering, packet);
         scene_movie.packet_cursor = (uint32)(result);
     }
-    ordering = scene_movie.ot;
-    DrawOTag(scene_movie.ot_native + 4);
+    scene_movie_submit_packets();
     return;
 }
 
@@ -925,7 +937,7 @@ uint32 scene_movie_begin_menu(void)
     clear.y = 0;
     clear.w = 320;
     clear.h = 480;
-    ClearImage(&clear, 0, 0, 0);
+    hd_ui_clear_display(&clear, 0);
     DrawSync(0);
     enabled = game_runtime.options.captions;
     flags = game_runtime.playback.caption_gate;
@@ -955,9 +967,9 @@ static void scene_movie_end_menu(void)
     clear.x = 0;
     clear.y = 0;
     clear.h = 480;
-    ClearImage(&clear, 0, 0, 0);
+    hd_ui_clear_display(&clear, 0);
     clear = movie_strip_capture_rect;
-    LoadImagePSX(&clear, scene_movie_capture.strip_valid ? scene_movie_capture.strip : NULL);
+    hd_ui_restore_display_strip(&clear, scene_movie_capture.strip_valid ? scene_movie_capture.strip : NULL);
     enabled = movie_captions.secondary_enabled;
     if (enabled != 0)
         subtitles_configure(255, 0, 0);
@@ -976,7 +988,7 @@ uint32 scene_movie_update_menu(void)
     scene_movie.packet_cursor = (uint32)(packet);
     scene_movie.packet_begin = packet;
     scene_movie.packet_native = scene_movie.packet_data[buffer];
-    ClearOTagR(scene_movie.ot_native, 5);
+    scene_movie_begin_packets();
     result = scene_movie_update_phase();
     if (result != 0)
     {
@@ -992,8 +1004,7 @@ uint32 scene_movie_update_menu(void)
         result = subtitles_draw(ordering, packet);
         scene_movie.packet_cursor = (uint32)(result);
     }
-    ordering = scene_movie.ot;
-    DrawOTag(scene_movie.ot_native + 4);
+    scene_movie_submit_packets();
     return 0;
 }
 
@@ -1031,31 +1042,6 @@ static void scene_movie_stream_idle(void)
     {
         (void)(uint32)(value == 0);
         return;
-    }
-}
-
-static uint32 scene_movie_wait_frame(uint32 nonblocking)
-{
-    uint32 value, remaining;
-    FUNCTION_MARKER(0x8005889C, "ACE3.BIN");
-    if (nonblocking != 0)
-    {
-        return scene_texture_decode_frame() != 0;
-    }
-    remaining = 120;
-    for (;;)
-    {
-        value = scene_texture_decode_frame();
-        if (value != 0)
-            return 1;
-        resource_poll();
-        VSync(0);
-        --remaining;
-        if ((sint32)remaining < 0)
-        {
-            scene_movie.stream_finished = (uint8)(1);
-            return 1;
-        }
     }
 }
 
@@ -1349,10 +1335,10 @@ void mission_movie_overlay_end(void)
     movie_control.clear_rect.x = (sint16)(0);
     movie_control.clear_rect.y = (sint16)(0);
     movie_control.clear_rect.h = (sint16)(240);
-    ClearImage(&movie_control.clear_rect, 1, 1, 1);
+    hd_ui_clear_display(&movie_control.clear_rect, 1);
     movie_control.clear_rect.x = (sint16)(0);
     movie_control.clear_rect.y = (sint16)(256);
-    ClearImage(&movie_control.clear_rect, 1, 1, 1);
+    hd_ui_clear_display(&movie_control.clear_rect, 1);
     {
         (void)(uint32)(mission_dispatch_scene_request());
         return;
@@ -1408,10 +1394,10 @@ void mission_movie_overlay_begin(void)
     movie_control.clear_rect.y = (sint16)(0);
     movie_control.clear_rect.w = (sint16)(320);
     movie_control.clear_rect.h = (sint16)(240);
-    ClearImage(&movie_control.clear_rect, 1, 1, 1);
+    hd_ui_clear_display(&movie_control.clear_rect, 1);
     movie_control.clear_rect.x = (sint16)(0);
     movie_control.clear_rect.y = (sint16)(256);
-    ClearImage(&movie_control.clear_rect, 1, 1, 1);
+    hd_ui_clear_display(&movie_control.clear_rect, 1);
     value = movie_captions.primary.enabled;
     if (value != 0)
         subtitles_configure(7, 0, 0);
@@ -1995,7 +1981,7 @@ void movie_restore_capture(void)
     resource_init_queue(0, 0);
     movie_stop_output();
     capture = movie_frame_capture_rect;
-    VSync(0);
+    psx_native_poll_events();
     if (!movie_control.capture_valid)
         abort();
     LoadImagePSX(&capture, movie_capture_pixels);
@@ -2054,7 +2040,7 @@ static sint32 movie_present_tick(void *opaque)
     pad_poll();
     pad_update_input(&pad_state[0], &game_input, pad_profiles);
     sound_update();
-    game_runtime.field_counter = VSync(-1);
+    game_runtime.field_counter = (uint32)xport_frame();
     context->before_tick = game_runtime.subtitles;
     movie_present_captions(context);
     return 1;
@@ -2113,9 +2099,9 @@ static sint32 movie_present_finish(void *opaque, uint32 step)
     PSX_RECT rectangle = {0, 0, 480, 240};
     if (!step)
     {
-        ClearImage(&rectangle, 1, 1, 1);
+        hd_ui_clear_display(&rectangle, 1);
         rectangle.y = 256;
-        ClearImage(&rectangle, 1, 1, 1);
+        hd_ui_clear_display(&rectangle, 1);
         if (movie_captions.primary.enabled)
             subtitles_configure(255, 0, 0);
     }
@@ -2159,7 +2145,7 @@ static void movie_present_play(void)
     if (movie_captions.primary.enabled)
         subtitles_configure(255, 0, 0);
     movie_control.phase = 4;
-    game_runtime.field_counter = VSync(-1);
+    game_runtime.field_counter = (uint32)xport_frame();
 }
 
 uint32 movie_frontend_frame(void)
@@ -2251,10 +2237,10 @@ uint32 movie_frontend_initialize_display(void)
     movie_control.clear_rect.y = (sint16)(0);
     movie_control.clear_rect.w = (sint16)(480);
     movie_control.clear_rect.h = (sint16)(240);
-    ClearImage(&movie_control.clear_rect, 1, 1, 1);
+    hd_ui_clear_display(&movie_control.clear_rect, 1);
     movie_control.clear_rect.x = (sint16)(0);
     movie_control.clear_rect.y = (sint16)(256);
-    ClearImage(&movie_control.clear_rect, 1, 1, 1);
+    hd_ui_clear_display(&movie_control.clear_rect, 1);
     DrawSync(0);
     if (movie_captions.primary.enabled)
         subtitles_configure(9, 0, 0);

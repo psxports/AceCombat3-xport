@@ -1,6 +1,67 @@
+#include <math.h>
 #include <stdlib.h>
 
 #include "game_functions.h"
+#include "hd.h"
+
+typedef struct
+{
+    MATRIXF view;
+    float center[2], focal;
+} HUD_HD_PROJECTION;
+
+static HUD_HD_PROJECTION hud_hd_read_projection(void)
+{
+    HUD_HD_PROJECTION projection;
+    uint32 control[5];
+    for (uint32 i = 0; i < 5; ++i)
+        control[i] = xport_gte_read_control(i);
+    for (uint32 i = 0; i < 9; ++i)
+        projection.view.m[i / 3][i % 3] = (sint16)(control[i / 2] >> ((i & 1u) * 16u)) * (1.0f / 4096.0f);
+    for (uint32 axis = 0; axis < 3; ++axis)
+        projection.view.t[axis] = (float)(sint32)xport_gte_read_control(5 + axis);
+    projection.center[0] = (float)(sint32)xport_gte_read_control(24) * (1.0f / 65536.0f);
+    projection.center[1] = (float)(sint32)xport_gte_read_control(25) * (1.0f / 65536.0f);
+    projection.focal = (float)(uint16)xport_gte_read_control(26);
+    return projection;
+}
+
+static void hud_hd_project(const HUD_HD_PROJECTION *projection, const VECTORF *position, float screen[2])
+{
+    VECTORF point;
+    ApplyMatrixf(&projection->view, position, &point);
+    const float depth = fmaxf(point.vz + projection->view.t[2], projection->focal * 0.5f);
+    const float scale = depth > 0.0f ? projection->focal / depth : 0.0f;
+    screen[0] = fminf(fmaxf(projection->center[0] + (point.vx + projection->view.t[0]) * scale, -1024.0f), 1023.0f);
+    screen[1] = fminf(fmaxf(projection->center[1] + (point.vy + projection->view.t[1]) * scale, -1024.0f), 1023.0f);
+}
+
+static VECTORF hud_hd_relative(const uint32 point[3], const uint32 origin[3])
+{
+    return (VECTORF){
+        (float)(sint32)(point[0] - origin[0]) * (1.0f / 4096.0f),
+        (float)(sint32)(point[1] - origin[1]) * (1.0f / 4096.0f),
+        (float)(sint32)(point[2] - origin[2]) * (1.0f / 4096.0f),
+    };
+}
+
+static void hud_hd_anchor_point(uint32 key, uint32 packed, const VECTORF *position)
+{
+    const XY original = {.xy = packed};
+    float screen[1][2];
+    const HUD_HD_PROJECTION projection = hud_hd_read_projection();
+    hud_hd_project(&projection, position, screen[0]);
+    hd_hud_points(key, 1, &original, screen);
+}
+
+static void hud_hd_emit_points(const void *packet, uint32 key, uint32 count, const uint32 *packed, const float (*screen)[2])
+{
+    XY original[4];
+    for (uint32 i = 0; i < count; ++i)
+        original[i].xy = packed[i];
+    hd_hud_points(key, count, original, screen);
+    hd_hud_bind(packet, 1, 1, key);
+}
 
 typedef struct
 {
@@ -125,10 +186,11 @@ static void hud_radar_update_distances(const HUD_RADAR_REFERENCE *reference);
 static void hud_radar_update(const HUD_RADAR_REFERENCE *reference);
 static void hud_radar_update_markers(const HUD_RADAR_REFERENCE *reference);
 static void hud_radar_update_contacts(const HUD_RADAR_REFERENCE *reference);
-static void hud_radar_draw(const HUD_RADAR_REFERENCE *reference);
+static void hud_radar_draw(const HUD_RADAR_REFERENCE *reference, const HUD_CONTEXT *context);
 static void hud_radar_draw_map(const HUD_RADAR_REFERENCE *reference);
 static void hud_radar_draw_waypoint(const HUD_RADAR_REFERENCE *reference, const uint32 *waypoint);
 
+static void hud_hd_bind_marker(uint32 key, const uint32 start[HUD_MARKER_POOL_COUNT]);
 static void hud_marker_draw_kind(uint8 index, uint32 x, uint32 y);
 static void hud_marker_draw_label(uint8 index, uint32 x, uint32 y);
 
@@ -306,6 +368,33 @@ struct HUD_INSTRUMENT_GPU_BANK
 };
 
 typedef char hud_instrument_gpu_bank_layout_check[sizeof(HUD_INSTRUMENT_GPU_BANK) == HUD_INSTRUMENT_GPU_BYTES && offsetof(HUD_INSTRUMENT_GPU_BANK, mode) == 0 && offsetof(HUD_INSTRUMENT_GPU_BANK, speed) == 8 && offsetof(HUD_INSTRUMENT_GPU_BANK, speed_polys) == 108 && offsetof(HUD_INSTRUMENT_GPU_BANK, altitude) == 156 && offsetof(HUD_INSTRUMENT_GPU_BANK, altitude_areas) == 416 && offsetof(HUD_INSTRUMENT_GPU_BANK, timer) == 440 && offsetof(HUD_INSTRUMENT_GPU_BANK, gauge) == 580 && offsetof(HUD_INSTRUMENT_GPU_BANK, health) == 780 && offsetof(HUD_INSTRUMENT_GPU_BANK, color_marks) == 900 && offsetof(HUD_INSTRUMENT_GPU_BANK, color_mark_lines) == 940 && offsetof(HUD_INSTRUMENT_GPU_BANK, color_frames) == 988 && offsetof(HUD_INSTRUMENT_GPU_BANK, color_frame_lines) == 1028 ? 1 : -1];
+
+uint32 hud_hd_radar_mirror(const void *packet, uint32 bank)
+{
+    if (!packet || bank >= 2 || !hud_control.packets.bank_data[bank])
+        return 0;
+    const POLY_FT4 *quads = hud_control.packets.bank_data[bank]->map.quads;
+    const uintptr_t offset = (uintptr_t)packet - (uintptr_t)quads;
+    if (offset >= sizeof(hud_control.packets.bank_data[bank]->map.quads) || offset % sizeof(*quads))
+        return 0;
+    const POLY_FT4 *quad = &quads[offset / sizeof(*quads)];
+    /* reversed spans store inclusive starts and exclusive ends in OG */
+    return (quad->p[0].uv.u > quad->p[1].uv.u ? 1u : 0u) | (quad->p[0].uv.v > quad->p[2].uv.v ? 2u : 0u);
+}
+
+sint32 hud_hd_anchor(const void *packet, uint32 bank)
+{
+    if (!packet || bank >= 2 || !hud_control.instrument_bank_data[bank])
+        return 0;
+    const uintptr_t offset = (uintptr_t)packet - (uintptr_t)hud_control.instrument_bank_data[bank];
+    if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, speed) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, altitude))
+        return -1;
+    if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, altitude) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, timer))
+        return 1;
+    if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, timer) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, gauge))
+        return -1;
+    return 0;
+}
 
 typedef struct
 {
@@ -815,6 +904,23 @@ void hud_speed_draw(uint32 object, uint32 dst, const HUD_INSTRUMENTS *instrument
     sy2 = (sint32)(0 - (uint32)sy2 * 37) >> 16;
     poly[0].p[3].y = (sint16)(uint16)(sy2 + 137);
     poly[1].p[3].y = (sint16)(uint16)(137 - sy2);
+    if (hd_hud_active())
+    {
+        for (uint32 side = 0; side < 2; ++side)
+        {
+            const float radius = side ? -9.25f : 9.25f;
+            const float azimuth = angle * (RAD12 / 4.0f);
+            const float spread = 1536.0f * (RAD12 / 4.0f);
+            const float screen[4][2] = {
+                {20.0f + radius * sinf(azimuth - spread), 137.0f - radius * cosf(azimuth - spread)},
+                {20.0f + radius * sinf(azimuth), 137.0f - radius * cosf(azimuth)},
+                {20.0f, 137.0f},
+                {20.0f + radius * sinf(azimuth + spread), 137.0f - radius * cosf(azimuth + spread)},
+            };
+            const uint32 packed[4] = {poly[side].p[0].xy, poly[side].p[1].xy, poly[side].p[2].xy, poly[side].p[3].xy};
+            hud_hd_emit_points(&poly[side], HD_HUD_SPEED + side, 4, packed, screen);
+        }
+    }
     tag = spr[0].tag;
     head = (*ot);
     spr[0].tag = (uint32)((tag & 0xFF000000) | (head & 0xFFFFFF));
@@ -882,6 +988,14 @@ void hud_altitude_draw(uint32 object, uint32 dst, const HUD_INSTRUMENTS *instrum
     spr[1].rgbc.b = (uint8)(((instruments->secondary_color[2])));
     if (rolling < 0)
         rolling += 10;
+    if (hd_hud_active())
+    {
+        const float travel = (float)(sint32)instruments->altitude * (-1.0f / 61440.0f);
+        const XY original = {.y = (sint16)rolling};
+        const float screen[1][2] = {{0.0f, travel - floorf(travel * 0.1f) * 10.0f}};
+        hd_hud_points(HD_HUD_ALTITUDE_TAPE, 1, &original, screen);
+        hd_hud_bind(&spr[2], sizeof(*spr), 5, HD_HUD_ALTITUDE_TAPE);
+    }
     field = dst + 50;
     offset = -10;
     for (i = 2; i < 7; ++i)
@@ -1376,6 +1490,13 @@ void hud_aim_update(void)
     prim->rgbc.b = (uint8)(value);
     prim->p[0].xy.x = (sint16)(uint16)((xy & 0xFFFF) - 10);
     prim->p[0].xy.y = (sint16)(uint16)((xy >> 16) - 10);
+    if (hd_hud_active())
+    {
+        const uint32 key = HD_HUD_AIM + hud_control.selected_target_idx;
+        const VECTORF position = hud_hd_relative(history, game_runtime.camera_view.pose.position);
+        hud_hd_anchor_point(key, xy, &position);
+        hd_hud_bind(prim, sizeof(*prim), 1, key);
+    }
     value = hud_control.flight_packets.used[HUD_FLIGHT_FIXED_CHAIN] + 1;
     hud_control.flight_packets.used[HUD_FLIGHT_FIXED_CHAIN] = value;
     {
@@ -2171,7 +2292,22 @@ void hud_radar_draw_marker(const HUD_RADAR_MARK *marker, HUD_GPU_BANK *bank)
     return;
 }
 
-static void hud_radar_draw(const HUD_RADAR_REFERENCE *reference)
+static void hud_hd_radar_marker(const SPRT *packet, const HUD_RADAR_MARK *marker, uint32 key, const HUD_CONTEXT *context, const uint32 position[3])
+{
+    const float heading = (context->angles[1] & 0x3FFFu) * (RAD12 / 4.0f);
+    const float sn = sinf(heading), cs = cosf(heading);
+    const float scale = 32.0f / (float)(sint32)hud_control.map_scale;
+    const VECTORF relative = hud_hd_relative(position, context->position);
+    const XY original = {.x = marker->x, .y = marker->y};
+    const float screen[1][2] = {{
+        44.0f + (relative.vx * cs - relative.vz * sn) * scale,
+        46.0f - (relative.vx * sn + relative.vz * cs) * scale,
+    }};
+    hd_hud_points(key, 1, &original, screen);
+    hd_hud_bind(packet, sizeof(*packet), 1, key);
+}
+
+static void hud_radar_draw(const HUD_RADAR_REFERENCE *reference, const HUD_CONTEXT *context)
 {
     static const uint32 waypoint[6] = {0xFB400000, 0xFFA00000, 0xFA500000, 0, 0, 0};
     uint32 pass, index, flags, mission;
@@ -2179,6 +2315,7 @@ static void hud_radar_draw(const HUD_RADAR_REFERENCE *reference)
     HUD_RADAR_MARK *record;
     FUNCTION_MARKER(0x8003DE5C, "ACE3.BIN");
     bank = hud_control.packets.current_data;
+    const sint32 hd = hd_hud_active() && hud_control.map_scale != 0;
     for (pass = 0; pass < 2; ++pass)
     {
         for (index = 2; index < 64; ++index)
@@ -2186,12 +2323,23 @@ static void hud_radar_draw(const HUD_RADAR_REFERENCE *reference)
             record = hud_radar_contact(index);
             flags = (*mission_actor_flags(index));
             if ((flags & 0x2000) && ((record->color != 0) == (pass != 0)))
+            {
+                const uint32 start = hud_control.packets.spr_count;
                 hud_radar_draw_marker(record, bank);
+                if (hd && start < hud_control.packets.spr_count)
+                    hud_hd_radar_marker(&bank->submitted_sprites[start], record, HD_HUD_RADAR_CONTACT + index, context, mission_actor(index)->pose.position);
+            }
         }
     }
     if ((sint32)hud_control.map_scale <= 0x8000)
         for (index = 0; index < 32; ++index)
-            hud_radar_draw_marker(&hud_control.radar_markers[index], bank);
+        {
+            const uint32 start = hud_control.packets.spr_count;
+            record = &hud_control.radar_markers[index];
+            hud_radar_draw_marker(record, bank);
+            if (hd && start < hud_control.packets.spr_count)
+                hud_hd_radar_marker(&bank->submitted_sprites[start], record, HD_HUD_RADAR_EFFECT + index, context, effect_objects.slot[index].pose.position);
+        }
     mission = (sint16)game_runtime.selection.mission;
     if (mission != 18 && mission != 37)
         return;
@@ -3804,7 +3952,7 @@ void hud_radar_draw_frame(const HUD_CONTEXT *context)
     hud_radar_draw_scale();
     hud_radar_draw_map(reference);
     hud_radar_update(reference);
-    hud_radar_draw(reference);
+    hud_radar_draw(reference, context);
     hud_radar_submit();
     result = game_runtime.account.hold_action_gate;
     if (result != 0)
@@ -5260,7 +5408,13 @@ void hud_markers_draw(void)
     FUNCTION_MARKER(0x8003EFE0, "ACE3.BIN");
     hud_markers_begin();
     hud_markers_update();
+    uint32 start[HUD_MARKER_POOL_COUNT];
+    const sint32 hd = hd_hud_active();
+    if (hd)
+        memcpy(start, hud_control.marker_packets.count, sizeof(start));
     hud_lock_draw();
+    if (hd && hud_control.lock.mode == 2)
+        hud_hd_bind_marker(HD_HUD_MARKERS + hud_control.lock.target_idx, start);
     {
         (void)(hud_markers_submit());
         return;
@@ -5358,6 +5512,21 @@ void hud_markers_reset(void)
     return;
 }
 
+static void hud_hd_bind_marker(uint32 key, const uint32 start[HUD_MARKER_POOL_COUNT])
+{
+    const HUD_MARKER_PACKET_STATE *packets = &hud_control.marker_packets;
+    const HUD_MARKER_PACKET_BANK *bank = packets->native;
+    const uint32 *end = packets->count;
+    if (start[HUD_MARKER_LINES] < end[HUD_MARKER_LINES] && start[HUD_MARKER_LINES] < sizeof(bank->lines) / sizeof(*bank->lines))
+        hd_hud_bind(&bank->lines[start[HUD_MARKER_LINES]], sizeof(*bank->lines), end[HUD_MARKER_LINES] - start[HUD_MARKER_LINES], key);
+    if (start[HUD_MARKER_POLYLINES] < end[HUD_MARKER_POLYLINES] && start[HUD_MARKER_POLYLINES] < sizeof(bank->polylines) / sizeof(*bank->polylines))
+        hd_hud_bind(&bank->polylines[start[HUD_MARKER_POLYLINES]], sizeof(*bank->polylines), end[HUD_MARKER_POLYLINES] - start[HUD_MARKER_POLYLINES], key);
+    if (start[HUD_MARKER_LABELS] < end[HUD_MARKER_LABELS] && start[HUD_MARKER_LABELS] < sizeof(bank->labels) / sizeof(*bank->labels))
+        hd_hud_bind(&bank->labels[start[HUD_MARKER_LABELS]], sizeof(*bank->labels), end[HUD_MARKER_LABELS] - start[HUD_MARKER_LABELS], key);
+    if (start[HUD_MARKER_DIGITS] < end[HUD_MARKER_DIGITS] && start[HUD_MARKER_DIGITS] < sizeof(bank->digits) / sizeof(*bank->digits))
+        hd_hud_bind(&bank->digits[start[HUD_MARKER_DIGITS]], sizeof(*bank->digits), end[HUD_MARKER_DIGITS] - start[HUD_MARKER_DIGITS], key);
+}
+
 void hud_markers_update(void)
 {
     uint16 left, right, top, bottom;
@@ -5366,6 +5535,7 @@ void hud_markers_update(void)
     MISSION_ACTOR_TARGET *metric;
     SPRT *digits;
     FUNCTION_MARKER(0x8003F520, "ACE3.BIN");
+    const sint32 hd = hd_hud_active();
     index = 0;
     do
     {
@@ -5378,6 +5548,9 @@ void hud_markers_update(void)
         kind = (descriptor->display_kind);
         if (kind == 0)
             goto next_descriptor;
+        uint32 start[HUD_MARKER_POOL_COUNT];
+        if (hd)
+            memcpy(start, hud_control.marker_packets.count, sizeof(start));
         switch (kind)
         {
             case 1:
@@ -5503,6 +5676,8 @@ void hud_markers_update(void)
                     hud_marker_draw_line_frame(index, color);
             }
         }
+        if (hd)
+            hud_hd_bind_marker(HD_HUD_MARKERS + index, start);
     next_descriptor:
         index += 1;
     } while (index < 64);
@@ -6682,6 +6857,21 @@ void hud_draw_compass_segment(uint32 angle, const HUD_CONTEXT *context)
         xport_gte_read_control(31);
         xport_gte_read_data(19);
     }
+    const sint32 hd = hd_hud_active();
+    float projected[6][2];
+    if (hd)
+    {
+        const HUD_HD_PROJECTION projection = hud_hd_read_projection();
+        const float middle_y = -3072.0f * sinf((sint16)context->angles[0] * (RAD12 / 4.0f));
+        const uint32 columns = odd ? 3u : 2u;
+        const uint32 headings[3] = {left_angle, odd ? masked : right_angle, right_angle};
+        for (uint32 i = 0; i < columns * 2; ++i)
+        {
+            const float azimuth = headings[i % columns] * (RAD12 / 4.0f);
+            const VECTORF position = {2048.0f * sinf(azimuth), middle_y - (i < columns ? (odd ? 144.0f : 196.0f) : 0.0f), 2048.0f * cosf(azimuth)};
+            hud_hd_project(&projection, &position, projected[i]);
+        }
+    }
     count = hud_control.flight_packets.used[HUD_FLIGHT_TEXTURED_QUADS];
     base = hud_control.flight_packets.cur;
     packet = base + 0x1F8 + count * 40;
@@ -6709,6 +6899,16 @@ void hud_draw_compass_segment(uint32 angle, const HUD_CONTEXT *context)
             prim->p[1].xy.xy = (uint32)(screen[1]);
             prim->p[2].xy.xy = (uint32)(screen[2]);
             prim->p[3].xy.xy = (uint32)(screen[3]);
+        }
+        if (hd)
+        {
+            const uint32 lower = j + (odd ? 3u : 2u);
+            const float quad[4][2] = {
+                {projected[j][0], projected[j][1]}, {projected[j + 1][0], projected[j + 1][1]},
+                {projected[lower][0], projected[lower][1]}, {projected[lower + 1][0], projected[lower + 1][1]},
+            };
+            const uint32 packed[4] = {prim->p[0].xy.xy, prim->p[1].xy.xy, prim->p[2].xy.xy, prim->p[3].xy.xy};
+            hud_hd_emit_points(prim, HD_HUD_COMPASS_LABEL + segment * 2u + j, 4, packed, quad);
         }
         value = hud_compass_segment_glyphs[segment][j];
         glyph = &glyphs[value];
@@ -6746,6 +6946,17 @@ void hud_draw_orientation_tetrahedron(uint32 x, uint32 y)
     FUNCTION_MARKER(0x8006477C, "ACE3.BIN");
     xport_gte_write_control(24, x << 16);
     xport_gte_write_control(25, y << 16);
+    const sint32 hd = hd_hud_active();
+    float projected[4][2];
+    if (hd)
+    {
+        const HUD_HD_PROJECTION projection = hud_hd_read_projection();
+        for (uint32 i = 0; i < 4; ++i)
+        {
+            const VECTORF position = {(float)(sint16)hud_orientation_vertices[i].xy, (float)(sint16)(hud_orientation_vertices[i].xy >> 16), (float)(sint16)hud_orientation_vertices[i].z};
+            hud_hd_project(&projection, &position, projected[i]);
+        }
+    }
     for (index = 0; index < 4; index += 1)
     {
         data = hud_orientation_vertices[index].xy;
@@ -6785,6 +6996,16 @@ void hud_draw_orientation_tetrahedron(uint32 x, uint32 y)
         tri->p[0].xy.xy = (uint32)(points[faces[index][0]]);
         tri->p[1].xy.xy = (uint32)(points[faces[index][1]]);
         tri->p[2].xy.xy = (uint32)(points[faces[index][2]]);
+        if (hd)
+        {
+            const float triangle[3][2] = {
+                {projected[faces[index][0]][0], projected[faces[index][0]][1]},
+                {projected[faces[index][1]][0], projected[faces[index][1]][1]},
+                {projected[faces[index][2]][0], projected[faces[index][2]][1]},
+            };
+            const uint32 packed[3] = {tri->p[0].xy.xy, tri->p[1].xy.xy, tri->p[2].xy.xy};
+            hud_hd_emit_points(tri, HD_HUD_ATTITUDE + index, 3, packed, triangle);
+        }
         count = hud_control.flight_packets.used[HUD_FLIGHT_SHADED_TRIS];
         packet += 28;
         hud_control.flight_packets.used[HUD_FLIGHT_SHADED_TRIS] = count + 1;
@@ -6806,6 +7027,15 @@ void hud_draw_orientation_tetrahedron(uint32 x, uint32 y)
         }
         seg->p[0].xy.xy = (uint32)(points[edges[index][0]]);
         seg->p[1].xy.xy = (uint32)(points[edges[index][1]]);
+        if (hd)
+        {
+            const float line[2][2] = {
+                {projected[edges[index][0]][0], projected[edges[index][0]][1]},
+                {projected[edges[index][1]][0], projected[edges[index][1]][1]},
+            };
+            const uint32 packed[2] = {seg->p[0].xy.xy, seg->p[1].xy.xy};
+            hud_hd_emit_points(seg, HD_HUD_ATTITUDE + 4u + index, 2, packed, line);
+        }
         count = hud_control.flight_packets.used[HUD_FLIGHT_SHADED_LINES];
         packet += 20;
         count += 1;
@@ -6971,6 +7201,8 @@ void hud_draw_target_angle_frame(const HUD_CONTEXT *context)
     prim->p[1].xy.x = (sint16)(uint16)(right);
     prim->p[2].xy.x = (sint16)(uint16)(right);
     prim->p[2].xy.y = (sint16)(uint16)(edge_y);
+    if (hd_hud_active())
+        hd_hud_bind(hud_control.flight_packets.native->markers, sizeof(*prim), 4, HD_HUD_ANGLE_FRAME);
     ordering = game_runtime.mission_control.ot;
     tag = prim->tag;
     ordering_entry = mission_ot_span(ordering, sizeof(*ordering_entry));
@@ -7016,6 +7248,10 @@ void hud_draw_compass_ring(const HUD_CONTEXT *context)
     xport_gte_read_data(8);
     xport_gte_read_control(31);
     xport_gte_read_data(19);
+    const sint32 hd = hd_hud_active();
+    HUD_HD_PROJECTION projection;
+    if (hd)
+        projection = hud_hd_read_projection();
     for (angle = 512; angle < 16385; angle += 512)
     {
         sine = (uint16)game_wave_at(((angle & 0x3FFF) << 1));
@@ -7046,6 +7282,19 @@ void hud_draw_compass_ring(const HUD_CONTEXT *context)
         prim->rgbc.b = (uint8)(value);
         prim->p[0].xy = published->compass.previous_screen;
         prim->p[1].xy = published->compass.current_screen;
+        if (hd)
+        {
+            float screen[2][2];
+            const float height = -3072.0f * sinf((sint16)context->angles[0] * (RAD12 / 4.0f));
+            for (uint32 j = 0; j < 2; ++j)
+            {
+                const float azimuth = (angle - 512 + j * 512) * (RAD12 / 4.0f);
+                const VECTORF position = {2048.0f * sinf(azimuth), height, 2048.0f * cosf(azimuth)};
+                hud_hd_project(&projection, &position, screen[j]);
+            }
+            const uint32 packed[2] = {prim->p[0].xy, prim->p[1].xy};
+            hud_hd_emit_points(prim, HD_HUD_COMPASS + (angle - 512) / 512, 2, packed, screen);
+        }
         count = hud_control.flight_packets.used[HUD_FLIGHT_LINES];
         hud_control.flight_packets.used[HUD_FLIGHT_LINES] = count + 1;
         published->compass.previous_screen = published->compass.current_screen;
@@ -7131,6 +7380,27 @@ void hud_draw_target_direction(void)
     red = hud_control.primary_color[0];
     green = hud_control.primary_color[1];
     blue = hud_control.primary_color[2];
+    if (hd_hud_active())
+    {
+        const float vx = (float)(sint32)vector[0], vy = (float)(sint32)vector[1], vz = (float)(sint32)vector[2];
+        const float lateral = sqrtf(vx * vx + vy * vy);
+        const float sn = lateral > 0.0f ? vx / lateral : 0.0f;
+        const float cs = lateral > 0.0f ? vy / lateral : 1.0f;
+        const float length = sqrtf(lateral * lateral + vz * vz);
+        const float height = length > 0.0f ? 32.0f * lateral / length : 0.0f;
+        const float half_width = fmaxf(11.0f - height * 0.5f, 3.0f);
+        const float cx = 160.0f + sn * 48.0f, cy = 120.0f + cs * 48.0f;
+        const float tip = fmaxf(height, 6.0f);
+        const float screen[4][2] = {
+            {cx + cs * half_width, cy - sn * half_width},
+            {cx + sn * tip, cy + cs * tip},
+            {cx - cs * half_width, cy + sn * half_width},
+            {cx + cs * half_width, cy - sn * half_width},
+        };
+        const uint32 left = points[1][0] | ((uint32)points[1][1] << 16);
+        const uint32 packed[4] = {left, points[0][0] | ((uint32)points[0][1] << 16), points[2][0] | ((uint32)points[2][1] << 16), left};
+        hud_hd_emit_points(&hud_control.flight_packets.native->waveform, HD_HUD_DIRECTION + selected, 4, packed, screen);
+    }
     count = hud_control.flight_packets.used[HUD_FLIGHT_WAVEFORM];
     base = hud_control.flight_packets.cur;
     packet = base + 0x878 + count * 40;
@@ -7200,6 +7470,8 @@ void hud_draw_steering_reference(const HUD_CONTEXT *context)
     uint32 value, a, b, c, d, e, x, y, z, p, q, r, u, v, w, projected, depth, pass, storage, packet, count;
     LINE_F2 *prim;
     FUNCTION_MARKER(0x8006447C, "ACE3.BIN");
+    const sint32 hd = hd_hud_active();
+    const VECTORF forward = {0.0f, 0.0f, 256.0f};
     xport_gte_write_control(5, 0);
     xport_gte_write_control(6, 0);
     xport_gte_write_control(7, 0);
@@ -7279,6 +7551,8 @@ void hud_draw_steering_reference(const HUD_CONTEXT *context)
         depth = (sint32)xport_gte_read_data(19) >> 2;
         if (pass == 0)
         {
+            if (hd && (sint32)depth > 0)
+                hud_hd_anchor_point(HD_HUD_ANGLE_FRAME, projected, &forward);
             hud_control.projected_x = projected;
             hud_control.projected_y = projected >> 16;
             hud_control.projected_depth = (uint32)(depth);
@@ -7308,6 +7582,11 @@ void hud_draw_steering_reference(const HUD_CONTEXT *context)
     value = projected >> 16;
     prim->p[1].y = (sint16)(uint16)(value);
     prim->p[0].y = (sint16)(uint16)(value);
+    if (hd)
+    {
+        hud_hd_anchor_point(HD_HUD_STEERING, projected, &forward);
+        hd_hud_bind(prim, sizeof(*prim), 2, HD_HUD_STEERING);
+    }
     count = hud_control.flight_packets.used[HUD_FLIGHT_LINES];
     hud_control.flight_packets.used[HUD_FLIGHT_LINES] = count + 1;
     value = hud_control.primary_color[0];
@@ -7517,6 +7796,15 @@ void hud_project_actor_markers(void)
         record->radius = (uint16)(size);
         if ((sint32)flags < 0)
             continue;
+        if (hd_hud_active())
+        {
+            const VECTORF position = hud_hd_relative(pose_owner_object->pose.position, game_runtime.camera_view.pose.position);
+            const XY original = {.x = record->x, .y = record->y};
+            float screen[1][2];
+            const HUD_HD_PROJECTION projection = hud_hd_read_projection();
+            hud_hd_project(&projection, &position, screen[0]);
+            hd_hud_points(HD_HUD_MARKERS + index, 1, &original, screen);
+        }
         value = (target->projection_flags) | 0x40000;
         target->projection_flags = (uint32)(value);
         if (((uint16)record->x) >= 321)
@@ -7997,6 +8285,13 @@ height_ready_66590:
     SetRotMatrix(&matrix);
     SetTransMatrix(&matrix);
     scene_geometry_project_short_vector(vector, screen);
+    const sint32 hd = hd_hud_active();
+    if (hd)
+    {
+        const uint32 impact[3] = {pose_owner_object->pose.position[0] + dx, target_y, pose_owner_object->pose.position[2] + dz};
+        const VECTORF position = hud_hd_relative(impact, game_runtime.camera_view.pose.position);
+        hud_hd_anchor_point(HD_HUD_IMPACT, screen[0] | ((uint32)screen[1] << 16), &position);
+    }
     base = hud_control.flight_packets.cur;
     count = hud_control.flight_packets.used[HUD_FLIGHT_LINES];
     packet = base + (count << 4) + 984;
@@ -8004,6 +8299,8 @@ height_ready_66590:
     {
         value = hud_control.primary_color[0];
         prim = hud_control.flight_packets.native && (packet - hud_control.flight_packets.cur - 984u) < sizeof(hud_control.flight_packets.native->lines) && (packet - hud_control.flight_packets.cur - 984u) % sizeof(LINE_F2) == 0 ? &hud_control.flight_packets.native->lines[(packet - hud_control.flight_packets.cur - 984u) / sizeof(LINE_F2)] : (LINE_F2 *)mission_packet_span(packet, sizeof(*prim));
+        if (hd && i == 0)
+            hd_hud_bind(prim, sizeof(*prim), 6, HD_HUD_IMPACT);
         prim->rgbc.r = (uint8)(value);
         value = hud_control.primary_color[1];
         prim->rgbc.g = (uint8)(value);
@@ -8070,6 +8367,27 @@ static uint32 hud_pitch_project_line(uint32 packet, HUD_INSTRUMENT_PUBLICATION *
     return flags;
 }
 
+static void hud_hd_pitch_line(uint32 packet, HUD_INSTRUMENT_PUBLICATION *work, uint32 key, sint32 pitch, sint32 side, sint32 label)
+{
+    LINE_F2 *line = mission_packet_span(packet, sizeof(*line));
+    const HUD_HD_PROJECTION projection = hud_hd_read_projection();
+    const float angle = pitch * (RAD12 / 4.0f);
+    const float vertical = -1024.0f * sinf(angle), depth = 1024.0f * cosf(angle);
+    float screen[2][2];
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        const VECTORF position = {(float)(sint16)work->pitch.points[i].axis[0], vertical, depth};
+        hud_hd_project(&projection, &position, screen[i]);
+    }
+    const uint32 packed[2] = {line->p[0].xy, line->p[1].xy};
+    hud_hd_emit_points(line, key, 2, packed, screen);
+    if (label)
+    {
+        const VECTORF position = {(float)(sint16)work->pitch.points[2].axis[0], vertical, depth};
+        hud_hd_anchor_point(HD_HUD_PITCH_LABEL + side, work->pitch.screen, &position);
+    }
+}
+
 void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
 {
     MATRIX first, second;
@@ -8081,6 +8399,7 @@ void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
     SPRT *digits;
     FUNCTION_MARKER(0x80064D98, "ACE3.BIN");
     HUD_INSTRUMENT_PUBLICATION *published = (HUD_INSTRUMENT_PUBLICATION *)getScratchAddr(0);
+    const sint32 hd = hd_hud_active();
     angles[0] = context->angles[0];
     angles[1] = 0;
     angles[2] = context->angles[2];
@@ -8202,6 +8521,7 @@ void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
         published->pitch.points[1].axis[0] = (uint16)(value);
         value = published->pitch.points[1].axis[0];
         published->pitch.points[2].axis[0] = (uint16)(value + 20);
+        const uint32 rung = (uint32)(((sint16)pitch_step / 227 + 146) % 73);
         flags = hud_pitch_project_line(packet, published);
         if ((sint32)flags >= 0)
         {
@@ -8209,6 +8529,8 @@ void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
             line->rgbc.r = (uint8)(red);
             line->rgbc.g = (uint8)(green);
             line->rgbc.b = (uint8)(blue);
+            if (hd)
+                hud_hd_pitch_line(packet, published, HD_HUD_PITCH + 2 * rung, (sint16)pitch_step, 0, 0);
             count = hud_control.flight_packets.used[HUD_FLIGHT_LINES];
             packet += 16;
             hud_control.flight_packets.used[HUD_FLIGHT_LINES] = count + 1;
@@ -8226,6 +8548,8 @@ void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
             line->rgbc.r = (uint8)(red);
             line->rgbc.g = (uint8)(green);
             line->rgbc.b = (uint8)(blue);
+            if (hd)
+                hud_hd_pitch_line(packet, published, HD_HUD_PITCH + 2 * rung + 1, (sint16)pitch_step, 1, 0);
             count = hud_control.flight_packets.used[HUD_FLIGHT_LINES];
             packet += 16;
             hud_control.flight_packets.used[HUD_FLIGHT_LINES] = count + 1;
@@ -8260,6 +8584,8 @@ void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
         line->rgbc.g = (uint8)(value);
         value = hud_control.primary_color[2];
         line->rgbc.b = (uint8)(value);
+        if (hd)
+            hud_hd_pitch_line(packet, published, HD_HUD_PITCH_FLOAT, (sint16)pitch_step, 0, 1);
         count = hud_control.flight_packets.used[HUD_FLIGHT_LINES];
         packet += 16;
         hud_control.flight_packets.used[HUD_FLIGHT_LINES] = count + 1;
@@ -8282,6 +8608,8 @@ void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
         line->rgbc.g = (uint8)(value);
         value = hud_control.primary_color[2];
         line->rgbc.b = (uint8)(value);
+        if (hd)
+            hud_hd_pitch_line(packet, published, HD_HUD_PITCH_FLOAT + 1, (sint16)pitch_step, 1, 1);
         count = hud_control.flight_packets.used[HUD_FLIGHT_LINES];
         hud_control.flight_packets.used[HUD_FLIGHT_LINES] = count + 1;
     }
@@ -8303,6 +8631,8 @@ void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
             y = (sint32)xy[side] >> 16;
             color = hud_control.number_color;
             hud_digit_draw(0xFFFFFFFF, x - 9, y - 3, 3, &digits[(packet - storage - 2208) / sizeof(SPRT)], color);
+            if (hd)
+                hd_hud_bind(&digits[(packet - storage - 2208) / sizeof(SPRT)], sizeof(SPRT), 1, HD_HUD_PITCH_LABEL + side);
             count = hud_control.flight_packets.used[HUD_FLIGHT_DIGITS];
             packet += 20;
             hud_control.flight_packets.used[HUD_FLIGHT_DIGITS] = count + 1;
@@ -8319,6 +8649,8 @@ void hud_draw_pitch_ladder(const HUD_CONTEXT *context)
         y = (sint32)xy[side] >> 16;
         color = hud_control.number_color;
         hud_digit_draw(digit, x + (i < 2 ? 0xFFFFFFFC : 1), y - 3, 3, &digits[(packet - storage - 2208) / sizeof(SPRT)], color);
+        if (hd)
+            hd_hud_bind(&digits[(packet - storage - 2208) / sizeof(SPRT)], sizeof(SPRT), 1, HD_HUD_PITCH_LABEL + side);
         count = hud_control.flight_packets.used[HUD_FLIGHT_DIGITS];
         packet += 20;
         hud_control.flight_packets.used[HUD_FLIGHT_DIGITS] = count + 1;

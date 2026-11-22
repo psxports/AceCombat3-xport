@@ -1,6 +1,9 @@
 #include "game_functions.h"
+#include "hd.h"
 #include <stdlib.h>
 #include <string.h>
+
+static sint32 game_uses_mission_renderer(void);
 
 static uint32 game_frame_contains(const PSX_RECT *draw, const PSX_RECT *display)
 {
@@ -124,65 +127,180 @@ void xport_main(void)
     game_run();
 }
 
-void game_run(void)
+static uint32 game_step(uint32 field, PSX_RECT *previous_draw, uint32 *previous_draw_complete)
 {
     uint32 flags;
     uint32 args;
     uint32 result;
     uint32 frame_ready;
+    uint32 scene = game_runtime.scene.mode;
+
+    game_apply_display_changes();
+    game_begin_frame_packets();
+    pad_poll();
+    pad_update_input(&pad_state[0], &game_input, pad_profiles);
+    sound_update();
+    hd_mission_begin_step();
+    scene_dispatch();
+    resource_poll();
+    args = gpu_packet_link((uintptr_t)game_runtime.frame_packets.first_tag);
+    result = game_frame_packet_cursor();
+    result = debug_text_draw(args, result);
+    game_frame_set_packet_cursor(result);
+    game_runtime.frame_timing.submit_counter = GetRCnt(0xF2000001);
+    DrawSync(0);
+    game_runtime.frame_timing.complete_counter = GetRCnt(0xF2000001);
+    if ((sint32)(field - game_runtime.field_counter) >= 0)
+        game_runtime.field_counter = field;
+    ResetRCnt(0xF2000001);
+    game_submit_frame();
+    flags = game_runtime.flags;
+    if (flags & 8)
+    {
+        game_runtime.flags = flags & 0xFFFFFFF7;
+        DrawSync(0);
+    }
+    frame_ready = game_frame_display_ready(previous_draw, previous_draw_complete);
+    hd_mission_end_step();
+    if (!(flags & 4))
+        hd_ui_finish_step(game_uses_mission_renderer(), scene != game_runtime.scene.mode);
+    flags = game_runtime.flags;
+    if (flags & 0x10000000)
+    {
+        game_runtime.flags = flags & 0xD3FFFFFF;
+        return frame_ready;
+    }
+    if (flags & 0x04000000)
+        game_runtime.flags = (flags & 0xFBFFFFFF) | 0x20000000;
+    flags = game_runtime.flags;
+    if (flags & 0x08000000)
+        game_runtime.flags = flags & 0xD7FFFFFF;
+    return frame_ready;
+}
+
+static sint32 game_mission_frame;
+
+void game_frame_use_mission_renderer(void)
+{
+    game_mission_frame = 1;
+}
+
+static sint32 game_uses_mission_renderer(void)
+{
+    return game_mission_frame;
+}
+
+static float game_render_phase(uint64 cursor)
+{
+    uint64 now;
+    float fraction = xport_frame_fract(&now);
+    uint32 fields = game_runtime.display.field_wait;
+    if (!fields)
+        fields = 1;
+    if (now < cursor)
+        return 0.0f;
+    if (now - cursor >= fields)
+        return 1.0f;
+    return ((float)(now - cursor) + fraction) / (float)fields;
+}
+
+void game_run(void)
+{
+    enum
+    {
+        GAME_MAX_CATCH_UP_STEPS = 4,
+        GAME_MAX_FIELD_DEBT = 8
+    };
+
+    static uint32 completed_pixels[320 * 480];
+    sint32 completed_width = 320;
+    sint32 completed_height = 240;
     uint32 previous_draw_complete = 0;
+    uint32 scanout_ready = 0;
     PSX_RECT previous_draw = {0};
+    uint64 cursor;
 
     FUNCTION_MARKER(0x800261A8, "ACE3.BIN");
-    /* The reviewed __main replacement is supplied by the native CRT */
     game_init();
-    VSync(0);
+    xport_set_cleanup(scene_texture_release_regions);
     SetDispMask(1);
+    if (!xport_is_headless())
+    {
+        if (hd_ui_start())
+        {
+            (void)hd_mission_start();
+            xport_set_cleanup(hd_mission_stop);
+        }
+        else
+            hd_mission_stop();
+    }
+    cursor = xport_frame();
+    sint32 hd_selected = xport_hd != 0;
+    hd_software_select(hd_selected);
+    game_runtime.field_counter = (uint32)cursor;
     for (;;)
     {
+        uint64 field;
+        uint32 step;
+
         gpu_frame_begin();
-        game_apply_display_changes();
-        game_begin_frame_packets();
-        pad_poll();
-        pad_update_input(&pad_state[0], &game_input, pad_profiles);
-        sound_update();
-        scene_dispatch();
-        resource_poll();
-        args = gpu_packet_link((uintptr_t)game_runtime.frame_packets.first_tag);
-        result = game_frame_packet_cursor();
-        result = debug_text_draw(args, result);
-        game_frame_set_packet_cursor(result);
-        result = GetRCnt(0xF2000001);
-        game_runtime.frame_timing.submit_counter = (uint32)(result);
-        DrawSync(0);
-        result = GetRCnt(0xF2000001);
-        game_runtime.frame_timing.complete_counter = (uint32)(result);
-        VSync((sint32)game_runtime.display.field_wait);
-        result = VSync(-1);
-        game_runtime.field_counter = result;
-        ResetRCnt(0xF2000001);
-        game_submit_frame();
-        flags = game_runtime.flags;
-        if (flags & 8)
+        psx_native_poll_events();
+        sint32 hd_requested = xport_hd != 0;
+        field = xport_frame();
+        if (hd_requested != hd_selected || field < cursor || field - cursor > GAME_MAX_FIELD_DEBT)
         {
-            game_runtime.flags = flags & 0xFFFFFFF7;
-            DrawSync(0);
+            if (hd_selected && !hd_requested && scanout_ready)
+                gpu_read_display(completed_pixels, sizeof(completed_pixels) / sizeof(*completed_pixels), &completed_width, &completed_height);
+            hd_selected = hd_requested;
+            hd_software_select(hd_selected);
+            cursor = field;
+            game_runtime.field_counter = (uint32)cursor;
+            hd_mission_reseed();
         }
-        frame_ready = game_frame_display_ready(&previous_draw, &previous_draw_complete);
+        for (step = 0; step < GAME_MAX_CATCH_UP_STEPS; ++step)
+        {
+            uint32 fields_per_step = game_runtime.display.field_wait;
+            uint32 scene = game_runtime.scene.mode;
+            uint32 scene_phase = game_runtime.scene.phase;
+            uint32 paused = game_runtime.flags & 0x20000000;
+
+            if (!fields_per_step)
+                fields_per_step = 1;
+            if (field - cursor < fields_per_step)
+                break;
+            cursor += fields_per_step;
+            scanout_ready = game_step((uint32)cursor, &previous_draw, &previous_draw_complete);
+            if (scanout_ready)
+            {
+                if (!hd_selected)
+                    gpu_read_display(completed_pixels, sizeof(completed_pixels) / sizeof(*completed_pixels), &completed_width, &completed_height);
+                if (!game_uses_mission_renderer() && !(game_runtime.flags & 4))
+                    hd_ui_record_display();
+            }
+            if (scene != game_runtime.scene.mode || paused != (game_runtime.flags & 0x20000000) || game_runtime.field_counter != (uint32)cursor)
+            {
+                cursor = xport_frame();
+                game_runtime.field_counter = (uint32)cursor;
+                hd_mission_reseed();
+                break;
+            }
+            if (game_uses_mission_renderer() && scene_phase != game_runtime.scene.phase)
+                hd_mission_reseed();
+        }
         gpu_frame_end();
-        if (frame_ready)
-            gpu_present();
-        flags = game_runtime.flags;
-        if (flags & 0x10000000)
+        if (hd_selected)
         {
-            game_runtime.flags = flags & 0xD3FFFFFF;
-            continue;
+            float render_phase = game_render_phase(cursor);
+            hd_ui_set_phase(render_phase);
+            sint32 presented = !(game_runtime.flags & 4) && (game_uses_mission_renderer() ? hd_mission_present(render_phase) : hd_ui_present());
+            if (!presented)
+                hd_present_clear();
         }
-        if (flags & 0x04000000)
-            game_runtime.flags = (flags & 0xFBFFFFFF) | 0x20000000;
-        flags = game_runtime.flags;
-        if (flags & 0x08000000)
-            game_runtime.flags = flags & 0xD7FFFFFF;
+        else
+        {
+            xport_present(completed_pixels, completed_width, completed_height, 0, 0, completed_width, completed_height, WND_TITLE);
+            xport_present_complete();
+        }
     }
 }
 
@@ -543,6 +661,7 @@ void game_begin_frame_packets(void)
     uint32 ot;
 
     FUNCTION_MARKER(0x80026050, "ACE3.BIN");
+    game_mission_frame = 0;
     if (!gpu_register_packet_range(frame_packet_pages, sizeof(frame_packet_pages)))
         abort();
     frame_packet_links_ready = 1;
@@ -575,9 +694,25 @@ void game_submit_frame(void)
     if (index >= 2)
         abort();
     PutDispEnv(game_runtime.surfaces.bank[index].display);
-    PutDrawEnv(game_runtime.surfaces.bank[index].draw);
+    DRAWENV *draw = game_runtime.surfaces.bank[index].draw;
+    hd_software_prepare(draw, index);
+    PutDrawEnv(draw);
+    if (game_runtime.flags & 4)
+        hd_ui_invalidate();
+    else if (game_uses_mission_renderer())
+    {
+        if (!hd_mission_capture_hud(draw, index))
+            hd_ui_invalidate();
+    }
+    else
+        hd_ui_capture_begin(draw, index);
     if (!(game_runtime.flags & 4))
+    {
+        hd_software_begin(draw, index);
         DrawOTag(&frame_packet_pages[index].ordering[2]);
+        hd_software_end(index);
+        hd_ui_capture_end();
+    }
     flags = game_runtime.flags;
     if (!(flags & 0x20000000))
     {

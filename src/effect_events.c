@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "game_functions.h"
+#include "hd.h"
 #include "psx_gte.h"
 
 static const uint32 timed_effect_positions_a[7][3] = {
@@ -23,7 +24,7 @@ static const uint32 timed_effect_positions_d[10][3] = {
 EFFECT_DRIFT_STATE effect_drift = {EFFECT_DRIFT_SEED_RESET};
 
 EFFECT_DRIFT_POOL const effect_drift_primary_pool = {effect_drift.primary_mask, effect_drift.primary, 3};
-EFFECT_DRIFT_POOL const effect_drift_secondary_pool = {effect_drift.secondary_mask, effect_drift.secondary, 10};
+EFFECT_DRIFT_POOL const effect_drift_secondary_pool = {effect_drift.secondary_mask, effect_drift.secondary, EFFECT_DRIFT_SECONDARY_GROUPS};
 
 EFFECT_LIGHT effect_light;
 
@@ -88,6 +89,7 @@ void effect_spawn_process(void)
         do
         {
             index = (sint16)queue->particle_index;
+            hd_mission_forget_particle(index);
             source_pose = queue->pose;
             slot = particles.slot + index;
             flags = queue->flags;
@@ -881,6 +883,7 @@ EFFECT_SEGMENT *effect_segment_allocate(void)
         ++index;
     }
     effect_events.segment_flags = (uint32)(flags | bit | (bit << 16));
+    hd_mission_forget_segment(index);
     return effect_events.segments + index;
 }
 
@@ -1074,7 +1077,7 @@ static uint32 effect_segment_clip(VECTOR *first, VECTOR *second, uint32 near_pla
 
 typedef char effect_render_packet_layout_check[sizeof(POLY_G4) == 36 && offsetof(POLY_G4, tag) == 0 && offsetof(POLY_G4, p) == 4 && sizeof(POINT_C) == 8 && offsetof(POINT_C, rgbc) == 0 && offsetof(POINT_C, xy) == 4 && sizeof(POLY_FT4) == 40 && offsetof(POLY_FT4, tag) == 0 && offsetof(POLY_FT4, rgbc) == 4 && offsetof(POLY_FT4, p) == 8 && sizeof(POINT_T) == 8 && offsetof(POINT_T, xy) == 0 && offsetof(POINT_T, uv_attr) == 4 && offsetof(POINT_T, uv) == 4 && offsetof(XY, y) == 2 && sizeof(DR_TPAGE) == 8 && offsetof(DR_TPAGE, code) == 4 && sizeof(TILE) == 16 && offsetof(TILE, rgbc) == 4 && offsetof(TILE, p) == 8 && offsetof(TILE, wh) == 12 ? 1 : -1];
 
-static uint32 effect_segment_draw_circle(uint32 packet, EFFECT_SEGMENT_DRAW_WORK *workspace, const EFFECT_SEGMENT_END *vertex)
+static uint32 effect_segment_draw_circle(uint32 packet, EFFECT_SEGMENT_DRAW_WORK *workspace, const EFFECT_SEGMENT_END *vertex, uint32 packets[HD_SEGMENT_QUADS])
 {
     POLY_G4 *quad;
     uint32 radius, screen, angle, trig, center_clip, x, y, a, b, c, index, offset, mask, next;
@@ -1163,6 +1166,7 @@ static uint32 effect_segment_draw_circle(uint32 packet, EFFECT_SEGMENT_DRAW_WORK
         }
         next = packet + 36;
         quad->tag = (uint32)((next & 0xFFFFFF) | 0x08000000);
+        packets[index] = packet;
         packet = next;
     next_sector:
         index += 1;
@@ -1171,7 +1175,7 @@ static uint32 effect_segment_draw_circle(uint32 packet, EFFECT_SEGMENT_DRAW_WORK
     return packet;
 }
 
-static uint32 effect_segment_draw_cap(uint32 packet, EFFECT_SEGMENT_DRAW_WORK *workspace, EFFECT_SEGMENT_END *vertex)
+static uint32 effect_segment_draw_cap(uint32 packet, EFFECT_SEGMENT_DRAW_WORK *workspace, EFFECT_SEGMENT_END *vertex, uint32 packets[3])
 {
     POLY_G4 *quad;
     uint32 radius, screen, angle, trig, center_clip, x, y, a, b, c, spread, twice, third, two_thirds, edge_value, side_value, mask;
@@ -1258,6 +1262,7 @@ static uint32 effect_segment_draw_cap(uint32 packet, EFFECT_SEGMENT_DRAW_WORK *w
     if (mask == 0)
     {
         quad = (POLY_G4 *)mission_packet_span(packet, sizeof(*quad));
+        packets[0] = packet;
         packet += 36;
         quad->tag = (uint32)((packet & 0xFFFFFF) | 0x08000000);
         edge_value = vertex->edge[0].scr.xy;
@@ -1286,6 +1291,7 @@ static uint32 effect_segment_draw_cap(uint32 packet, EFFECT_SEGMENT_DRAW_WORK *w
     if ((mask & side_value) == 0)
     {
         quad = (POLY_G4 *)mission_packet_span(packet, sizeof(*quad));
+        packets[1] = packet;
         packet += 36;
         quad->tag = (uint32)((packet & 0xFFFFFF) | 0x08000000);
         edge_value = workspace->scr[1].xy;
@@ -1314,6 +1320,7 @@ static uint32 effect_segment_draw_cap(uint32 packet, EFFECT_SEGMENT_DRAW_WORK *w
             return packet;
     }
     quad = (POLY_G4 *)mission_packet_span(packet, sizeof(*quad));
+    packets[2] = packet;
     packet += 36;
     quad->tag = (uint32)((packet & 0xFFFFFF) | 0x08000000);
     edge_value = vertex->edge[1].scr.xy;
@@ -1332,7 +1339,7 @@ static uint32 effect_segment_draw_cap(uint32 packet, EFFECT_SEGMENT_DRAW_WORK *w
     return packet;
 }
 
-static void effect_segment_draw_span(uint32 *ordering, EFFECT_SEGMENT_END *first, EFFECT_SEGMENT_END *second, EFFECT_SEGMENT_DRAW_WORK *workspace, EFFECT_FRAME_CONTEXT *frame)
+static void effect_segment_draw_span(uint32 *ordering, EFFECT_SEGMENT_END *first, EFFECT_SEGMENT_END *second, EFFECT_SEGMENT_DRAW_WORK *workspace, EFFECT_FRAME_CONTEXT *frame, HD_SEGMENT_SOURCE *source)
 {
     POLY_G4 *quad;
     uint32 dx, dy, angle, distance, a, b, c, value, packet, magnitude, numerator, parameter, common, result;
@@ -1375,7 +1382,10 @@ static void effect_segment_draw_span(uint32 *ordering, EFFECT_SEGMENT_END *first
     if ((sint32)dx < 0)
         magnitude = 0 - dx;
     if ((sint32)magnitude >= (sint32)distance)
-        packet = effect_segment_draw_circle(packet, workspace, (sint32)dx < 0 ? second : first);
+    {
+        source->circle = (sint32)dx < 0 ? 2 : 1;
+        packet = effect_segment_draw_circle(packet, workspace, source->circle == 2 ? second : first, source->packet);
+    }
     else
     {
         numerator = dx << 14;
@@ -1387,11 +1397,11 @@ static void effect_segment_draw_span(uint32 *ordering, EFFECT_SEGMENT_END *first
         value = game_angle_asin(value);
         parameter = (sint32)value >> 2;
         workspace->spread = parameter + 1024;
-        packet = effect_segment_draw_cap(packet, workspace, first);
+        packet = effect_segment_draw_cap(packet, workspace, first, source->packet);
         a = workspace->angle;
         workspace->spread = 1024 - parameter;
         workspace->angle = a + 2048;
-        packet = effect_segment_draw_cap(packet, workspace, second);
+        packet = effect_segment_draw_cap(packet, workspace, second, source->packet + 3);
         a = first->center_clip;
         b = second->center_clip;
         c = first->edge[0].clip;
@@ -1400,6 +1410,7 @@ static void effect_segment_draw_span(uint32 *ordering, EFFECT_SEGMENT_END *first
         if ((common & c & b) == 0)
         {
             quad = (POLY_G4 *)mission_packet_span(packet, sizeof(*quad));
+            source->packet[6] = packet;
             packet += 36;
             quad->tag = (uint32)((packet & 0xFFFFFF) | 0x08000000);
             a = first->center.xy;
@@ -1422,6 +1433,7 @@ static void effect_segment_draw_span(uint32 *ordering, EFFECT_SEGMENT_END *first
         if ((common & a & b) == 0)
         {
             quad = (POLY_G4 *)mission_packet_span(packet, sizeof(*quad));
+            source->packet[7] = packet;
             packet += 36;
             quad->tag = (uint32)((packet & 0xFFFFFF) | 0x08000000);
             a = first->center.xy;
@@ -1471,6 +1483,7 @@ static void effect_segment_draw_span(uint32 *ordering, EFFECT_SEGMENT_END *first
 
 static void effect_segment_draw_record(EFFECT_FRAME_CONTEXT *frame, EFFECT_SEGMENT_CONTEXT *matrix, const EFFECT_SEGMENT *record)
 {
+    HD_SEGMENT_SOURCE sources[HD_SEGMENT_LAYERS] = {0};
     uint32 kind, phase, shift, origin_x, origin_y, origin_z, x, y, z, value, near_plane, a, b, c, first_depth, second_depth, bucket, intensity, numerator, divisor, first_radius, second_radius, color, inner_color;
     uint32 *ordering;
     FUNCTION_MARKER(0x8009236C, "ACE3.BIN");
@@ -1633,14 +1646,16 @@ static void effect_segment_draw_record(EFFECT_FRAME_CONTEXT *frame, EFFECT_SEGME
     ordering = matrix->ot_entry;
     matrix->end[1].color = color;
     matrix->end[0].color = color;
-    effect_segment_draw_span(ordering, matrix->end, matrix->end + 1, &matrix->draw, frame);
+    effect_segment_draw_span(ordering, matrix->end, matrix->end + 1, &matrix->draw, frame, &sources[0]);
     ordering = matrix->ot_entry;
     matrix->end[0].radius = (sint32)first_radius >> 1;
     matrix->end[1].color = inner_color;
     matrix->end[0].color = inner_color;
     matrix->end[1].radius = (sint32)second_radius >> 1;
     {
-        (void)(effect_segment_draw_span(ordering, matrix->end, matrix->end + 1, &matrix->draw, frame));
+        effect_segment_draw_span(ordering, matrix->end, matrix->end + 1, &matrix->draw, frame, &sources[1]);
+        const XY centers[2] = {matrix->end[0].center, matrix->end[1].center};
+        hd_mission_capture_segment((uint32)(record - effect_events.segments), matrix->endpoint, centers, (float)(1u << (shift - 12u)), bucket, sources, frame->packet);
         return;
     }
 }
@@ -1947,6 +1962,7 @@ void effect_aircraft_draw(EFFECT_FRAME_CONTEXT *frame)
     if (result != 0)
         return;
     packet = frame->packet;
+    const uint32 first_effect_packet = packet;
     tick = game_runtime.gameplay_counter;
     random = effect_noise.sample;
     value = ((uint32)random[(tick & 255) * 2] | ((uint32)random[(tick & 255) * 2 + 1] << 16));
@@ -2032,6 +2048,7 @@ void effect_aircraft_draw(EFFECT_FRAME_CONTEXT *frame)
                 context.quad.endpoint[0].y = (sint16)(uint16)(value + (((sint32)c >> 1) & 1));
             }
             effect_quad_build(quad->p, &context.quad);
+            hd_mission_capture_cockpit_quad(target, 0, kind, 0, quad->p);
         }
     }
     kind = context.kind;
@@ -2112,7 +2129,9 @@ void effect_aircraft_draw(EFFECT_FRAME_CONTEXT *frame)
         quad->p[1].xy.xy = b;
         quad->p[2].xy.xy = c;
         quad->p[3].xy.xy = d;
+        hd_mission_capture_cockpit_quad(target, 1, kind, context.tick & 1u, context.corner);
         frame->packet = packet;
+        hd_mission_capture_cockpit_effect(first_effect_packet, packet);
         return;
     }
     strength = context.strength;
@@ -2156,12 +2175,14 @@ void effect_aircraft_draw(EFFECT_FRAME_CONTEXT *frame)
         value = (uint16)context.corner[(i & 2) != 0 ? 2 : 1].xy.y;
         quad->p[3].xy.y = (sint16)(uint16)(value);
         quad->p[2].xy.y = (sint16)(uint16)(value);
+        hd_mission_capture_cockpit_quad(packet, i + 1u, kind, 0, quad->p);
     }
     root = frame->ot;
     target = root + 8;
     next = packet - 40;
     result = effect_light_prepend_chain(mission_ot_span((target + 2) & 0xFFFFFFFC, sizeof(uint32)), (target + 2) & 3, start, next, 0x003880FF);
     frame->packet = packet;
+    hd_mission_capture_cockpit_effect(first_effect_packet, packet);
     return;
 }
 
@@ -2177,6 +2198,7 @@ EFFECT_RENDER *effect_render_allocate(void)
         ++index;
     }
     effect_events.render_mask = mask | bit;
+    hd_mission_forget_render_effect(index);
     return effect_events.render + index;
 }
 
@@ -2304,6 +2326,7 @@ static void effect_render_draw_ring(const EFFECT_RENDER *effect, EFFECT_RENDER_C
     color |= (color << 8) | (color << 16);
     value = (sint16)context->radius;
     context->color = color;
+    const uint32 slot = (uint32)(effect - effect_events.render);
     if ((sint32)value < 2)
     {
         ot_entry = context->ot_entry;
@@ -2320,6 +2343,7 @@ static void effect_render_draw_ring(const EFFECT_RENDER *effect, EFFECT_RENDER_C
         result = context->center.xy;
         pixel->p[0].xy = result;
         frame->packet = packet + 12;
+        hd_mission_capture_radial(slot, effect->position, 0, 0, 0, bucket, packet, frame->packet);
         return;
     }
     packet = frame->packet;
@@ -2477,6 +2501,10 @@ static void effect_render_draw_ring(const EFFECT_RENDER *effect, EFFECT_RENDER_C
     value = effect_light_prepend_chain(ot_entry, 2, value, cursor, seed);
     result = cursor + 8;
     frame->packet = result;
+    const float units_per_pixel = (float)depth / (sint16)frame->projection;
+    float outer = (sint16)context->radius * units_per_pixel;
+    float inner = (sint16)context->radius >= 25 ? (sint16)context->inner_radius * units_per_pixel : 0.0f;
+    hd_mission_capture_radial(slot, effect->position, outer, inner, count, bucket, packet + 8, result);
     return;
 }
 
@@ -2492,7 +2520,8 @@ typedef char effect_masked_quad_packet_layout_check[sizeof(EFFECT_MASKED_QUAD_PA
 
 static void effect_render_draw_mesh(const EFFECT_RENDER *effect, EFFECT_RENDER_CONTEXT *context, EFFECT_FRAME_CONTEXT *frame)
 {
-    uint32 i, j, value, other, component, magnitude, duration, counter, product, scale[3], low, high, a, b, c, d, e, x, y, z, u, v, w, p, q, r, packet, end, depth, bucket;
+    HD_RENDER_MESH_SECTOR sectors[HD_RENDER_MESH_SECTORS] = {0};
+    uint32 i, j, value, other, component, magnitude, duration, counter, product, scale[3], low, high, a, b, c, d, e, x, y, z, u, v, w, p, q, r, packet, end, depth, bucket = 0;
     uint32 *ordering;
     EFFECT_MASKED_QUAD_PACKET *quad;
     uint32 *entry;
@@ -2525,6 +2554,7 @@ static void effect_render_draw_mesh(const EFFECT_RENDER *effect, EFFECT_RENDER_C
     context->angles.vz = (sint16)(uint16)(counter << 7);
     context->angles.vy = (sint16)(uint16)(value);
     RotMatrixYXZ(&context->angles, &context->matrix);
+    const MATRIX model_rotation = context->matrix;
     value = (sint32)(counter << 10) / (sint32)duration;
     product = rsin((sint32)value);
     value = (sint16)effect->radius;
@@ -2632,7 +2662,7 @@ static void effect_render_draw_mesh(const EFFECT_RENDER *effect, EFFECT_RENDER_C
     end = packet + 36;
     context->first_flags = a;
     context->color = b | (b << 8) | (b << 16);
-    for (i = 0; i < 15; ++i)
+    for (i = 0; i < HD_RENDER_MESH_SECTORS - 1; ++i)
     {
         a = context->sine[2 + i * 2];
         product = a * 3;
@@ -2693,6 +2723,7 @@ static void effect_render_draw_mesh(const EFFECT_RENDER *effect, EFFECT_RENDER_C
             value = *entry;
             end += 44;
             quad->tag = value | 0x0A000000;
+            sectors[i] = (HD_RENDER_MESH_SECTOR){packet, bucket};
             value = packet & 0xFFFFFF;
             packet += 44;
             ordering = context->ot_entry;
@@ -2735,6 +2766,7 @@ static void effect_render_draw_mesh(const EFFECT_RENDER *effect, EFFECT_RENDER_C
             entry = ordering;
             value = *entry;
             quad->tag = value | 0x0A000000;
+            sectors[i] = (HD_RENDER_MESH_SECTOR){packet, bucket};
             value = packet & 0xFFFFFF;
             packet += 44;
             ordering = context->ot_entry;
@@ -2756,6 +2788,7 @@ static void effect_render_draw_mesh(const EFFECT_RENDER *effect, EFFECT_RENDER_C
     xport_gte_write_control(6, 0);
     xport_gte_write_control(7, 0);
     frame->packet = packet;
+    hd_mission_capture_render_mesh((uint32)(effect - effect_events.render), effect->position, &model_rotation, (sint32)context->scale[0], context->color, sectors, packet);
     return;
 }
 
@@ -2922,6 +2955,8 @@ static void effect_render_draw_disc(const EFFECT_RENDER *object, EFFECT_RENDER_C
     ordering_link->addr = head & 0xFFFFFF;
     value = cursor + 44;
     frame->packet = value;
+    float extent = (sint32)radius * (float)depth / (sint16)frame->projection;
+    hd_mission_capture_radial((uint32)(object - effect_events.render), object->position, extent, 0, count, bucket, packet + 16, value);
     return;
 }
 
@@ -3005,6 +3040,10 @@ EFFECT_DRIFT *effect_drift_allocate(const EFFECT_DRIFT_POOL *pool)
             ++target;
         }
         *masks = (mask | bit);
+        if (pool == &effect_drift_secondary_pool)
+            hd_mission_forget_drift((uint32)(target - pool->slots));
+        else if (pool == &effect_drift_primary_pool)
+            hd_mission_forget_drift(EFFECT_DRIFT_SECONDARY_SLOTS + (uint32)(target - pool->slots));
         return target;
     }
     return 0;
@@ -3104,6 +3143,7 @@ EFFECT_DRIFT *effect_drift_allocate_pending(void)
             pending = effect_drift.primary_pending[group];
             *masks = (bits | mask);
             effect_drift.primary_pending[group] = (uint32)(pending | mask);
+            hd_mission_forget_drift(EFFECT_DRIFT_SECONDARY_SLOTS + (uint32)(record - effect_drift.primary));
             return record;
         }
         ++masks;
@@ -3117,6 +3157,7 @@ typedef struct
     XY scr;
     uint16 bucket;
     uint16 size;
+    sint32 depth;
 } EFFECT_DRIFT_PROJECTED;
 
 typedef struct
@@ -3556,7 +3597,7 @@ typedef struct
 typedef struct
 {
     uint32 tag;
-    POINT_C dots[6];
+    POINT_C dots[EFFECT_DRIFT_DOTS_PER_BATCH];
 } EFFECT_DRIFT_DOT_BATCH;
 
 typedef char drift_draw_packet_layout_check[sizeof(TILE_1) == 12 && offsetof(TILE_1, rgbc) == 4 && offsetof(TILE_1, p) == 8 && sizeof(POLY_F3) == 20 && offsetof(POLY_F3, p) == 8 && sizeof(POLY_FT3) == 32 && offsetof(POLY_FT3, p) == 8 && sizeof(POINT_T) == 8 && offsetof(POINT_T, uv) == 4 && sizeof(POINT_C) == 8 && offsetof(POINT_C, xy) == 4 && sizeof(EFFECT_DRIFT_DOT_BATCH) == 52 && offsetof(EFFECT_DRIFT_DOT_BATCH, dots) == 4 ? 1 : -1];
@@ -3667,6 +3708,7 @@ static void effect_drift_draw_sprite(const EFFECT_DRIFT *effect, EFFECT_FRAME_CO
         dot->rgbc.rgbc = (uint32)((value & 0x800) != 0 ? 0x68636363 : 0x68181818);
         dot->p[0].xy = (uint32)(screen);
         result = packet + 12;
+        hd_mission_capture_drift_sprite((uint32)(effect - effect_drift.secondary), effect->position, NULL, 0, NULL, packet, result);
         frame->packet = result;
         {
             (void)(result);
@@ -3767,6 +3809,8 @@ static void effect_drift_draw_sprite(const EFFECT_DRIFT *effect, EFFECT_FRAME_CO
     RGBC *packet_color = mission_packet_span(packet + 4, sizeof(*packet_color));
     packet_color->rgbc = color;
     result = frame->packet + words * 4;
+    const SVECTOR points[3] = {{0, 0, -2048, 0}, {0, 1024, 512, 0}, {0, -768, (sint16)((context->angles.value[0] & 7u) << 9), 0}};
+    hd_mission_capture_drift_sprite((uint32)(effect - effect_drift.secondary), effect->position, &context->matrix, shift, points, packet, result);
     frame->packet = result;
     {
         (void)(result);
@@ -3780,6 +3824,9 @@ static const uint32 drift_style_colors[7][3] = {
 
 static void effect_drift_draw_shape(const EFFECT_DRIFT *effect, EFFECT_FRAME_CONTEXT *frame, EFFECT_DRIFT_DRAW_CONTEXT *context)
 {
+    SVECTOR points[EFFECT_DRIFT_SHAPE_DOTS];
+    RGBC colors[EFFECT_DRIFT_SHAPE_DOTS];
+    uint32 dots = 0;
     const uint16 *seed_sample;
     const uint32 *geometry;
     const uint16 *noise;
@@ -4001,6 +4048,9 @@ static void effect_drift_draw_shape(const EFFECT_DRIFT *effect, EFFECT_FRAME_CON
         batch->dots[4].rgbc.rgbc = (uint32)(value);
         value = xport_gte_read_data(22);
         batch->dots[5].rgbc.rgbc = (uint32)(value);
+        for (uint32 i = 0; i < EFFECT_DRIFT_DOTS_PER_BATCH; ++i)
+            colors[dots + i] = batch->dots[i].rgbc;
+        memcpy(points + dots, context->vertices, sizeof(context->vertices));
         gte_ldv3(context->vertices, context->vertices + 1, context->vertices + 2);
         word = *geometry;
         ++geometry;
@@ -4033,6 +4083,8 @@ static void effect_drift_draw_shape(const EFFECT_DRIFT *effect, EFFECT_FRAME_CON
         batch->dots[1].xy.xy = (uint32)(value);
         value = xport_gte_read_data(14);
         batch->dots[2].xy.xy = (uint32)(value);
+        memcpy(points + dots + 3, context->vertices, sizeof(context->vertices));
+        dots += EFFECT_DRIFT_DOTS_PER_BATCH;
         gte_ldv3(context->vertices, context->vertices + 1, context->vertices + 2);
         next = packet + 52;
         batch->tag = (uint32)((next & 0xFFFFFF) | 0x0C000000);
@@ -4056,6 +4108,7 @@ static void effect_drift_draw_shape(const EFFECT_DRIFT *effect, EFFECT_FRAME_CON
     ordering += bucket * 4;
     start = frame->packet;
     result = effect_light_prepend_chain(mission_ot_span((ordering + 2) & 0xFFFFFFFC, sizeof(uint32)), (ordering + 2) & 3, start, tail, seed);
+    hd_mission_capture_drift((uint32)(effect - effect_drift.secondary), effect->position, &context->matrix, shift, points, colors, dots, start, packet);
     frame->packet = packet;
     {
         (void)(result);
@@ -4159,6 +4212,7 @@ void effect_drift_project(EFFECT_FRAME_CONTEXT *frame)
                 goto next_effect;
             bucket = (uint32)((sint32)depth >> 3) - 1;
             output->scr.xy = screen;
+            output->depth = (sint32)depth;
             if ((sint32)bucket >= 4095)
                 bucket = 4094;
             else if ((sint32)bucket < 0)
@@ -4215,7 +4269,9 @@ void effect_drift_project(EFFECT_FRAME_CONTEXT *frame)
                 ++count;
                 geometry = output;
                 ++output;
+                uint32 first = context.packet;
                 callback(&context, geometry, record);
+                hd_mission_capture_drift_billboard((uint32)(record - effect_drift.primary), record->position, context.width | ((uint32)context.height << 16), context.offset, ((uint32)((sint32)context.angle >> 2)) & 0xfffu, (float)geometry->depth / (sint16)frame->projection, first, context.packet);
             }
             mask >>= 1;
             ++record;
@@ -4252,7 +4308,7 @@ void effect_drift_draw(EFFECT_FRAME_CONTEXT *frame)
     context.rotation[2] = a;
     context.rotation[3] = b;
     context.rotation[4] = c;
-    for (group = 0; group < 10; ++group)
+    for (group = 0; group < EFFECT_DRIFT_SECONDARY_GROUPS; ++group)
     {
         bits = effect_drift.secondary_mask[group];
         if (bits != 0)
@@ -4332,6 +4388,16 @@ void effect_light_init(EFFECT_LIGHT *state)
     context.angles.vz = 0;
     context.angles.vx = game_runtime.render_settings.light_angles[0][0];
     context.angles.vy = game_runtime.render_settings.light_angles[0][1];
+    const VECTORF angles = {context.angles.vx * RAD12, context.angles.vy * RAD12, 0.0f};
+    const VECTORF forward = {0.0f, 0.0f, 16384.0f};
+    MATRIXF basis;
+    RotMatrixYXZf(&angles, &basis);
+    ApplyMatrixf(&basis, &forward, &state->sun_direction);
+    for (uint32 corner = 0; corner < 4; ++corner)
+    {
+        const VECTORF point = {corner & 1u ? 442.0f : -442.0f, corner & 2u ? 442.0f : -442.0f, forward.vz};
+        ApplyMatrixf(&basis, &point, &state->sun_disk[corner]);
+    }
     RotMatrixYXZ(&context.angles, &context.matrix);
     a = ((uint32)(uint16)context.matrix.m[0][0] | ((uint32)(uint16)context.matrix.m[0][1] << 16));
     b = ((uint32)(uint16)context.matrix.m[0][2] | ((uint32)(uint16)context.matrix.m[1][0] << 16));
@@ -4415,6 +4481,7 @@ void effect_light_draw_halo(EFFECT_LIGHT *state, uint32 color, EFFECT_FRAME_CONT
     EFFECT_LIGHT_HALO_CONTEXT context;
     uint32 camera, a, b, c, d, e, gap, product, size, third, value, x, y, start, packet, i, j, angle, next, low, high, ordering;
     FUNCTION_MARKER(0x8008B310, "ACE3.BIN");
+    hd_mission_capture_scene_halo(&state->sun_direction, color);
     camera = frame->camera.word[1];
     if ((sint32)camera < (sint32)0xF8800000)
         return;
@@ -4587,6 +4654,7 @@ void effect_light_draw_halo(EFFECT_LIGHT *state, uint32 color, EFFECT_FRAME_CONT
     ordering += 120;
     effect_light_prepend_chain(mission_ot_span((ordering + 2) & 0xFFFFFFFC, sizeof(uint32)), (ordering + 2) & 3, start, packet, packet);
     frame->packet = packet + 8;
+    hd_mission_exclude_scene_halo_packets(start, frame->packet);
     a = ((uint32)(uint16)game_runtime.mission_matrices.view.m[0][0] | ((uint32)(uint16)game_runtime.mission_matrices.view.m[0][1] << 16));
     b = ((uint32)(uint16)game_runtime.mission_matrices.view.m[0][2] | ((uint32)(uint16)game_runtime.mission_matrices.view.m[1][0] << 16));
     xport_gte_write_control(0, a);
@@ -4613,16 +4681,7 @@ typedef struct
     uint16 uv[2];
 } EFFECT_LIGHT_RING_WORK;
 
-typedef struct
-{
-    uint8 type;
-    uint8 threshold;
-    uint16 palette;
-    sint16 radius;
-    sint16 coefficient;
-} LIGHT_RING_STYLE;
-
-static const LIGHT_RING_STYLE light_ring_styles[10] = {
+const LIGHT_RING_STYLE light_ring_styles[EFFECT_LIGHT_RING_COUNT] = {
     {0, 48, 17238, 46, -4500}, {1, 16, 17110, 22, -3600}, {3, 48, 16982, 8, -2700}, {1, 32, 17046, 16, -2100}, {2, 52, 17046, 6, -1700}, {2, 40, 17046, 9, -1400}, {3, 48, 16982, 3, -900}, {3, 28, 16982, 2, 400}, {1, 56, 17046, 9, 2000}, {1, 0, 17174, 14, 2800},
 };
 
@@ -4633,7 +4692,7 @@ static void effect_light_draw_rings(uint32 center, uint32 size, EFFECT_FRAME_CON
     uint32 packet, index, threshold, strength, coefficient, value, product, type, color, uv, edge, palette, radius, link, corner, x, y, tail_seed, ordering, start, tail, result;
     FUNCTION_MARKER(0x8008B7AC, "ACE3.BIN");
     packet = frame->packet;
-    for (index = 0; index < 10; ++index)
+    for (index = 0; index < EFFECT_LIGHT_RING_COUNT; ++index)
     {
         const LIGHT_RING_STYLE *style = &light_ring_styles[index];
         threshold = style->threshold;
@@ -4753,6 +4812,7 @@ void effect_light_draw_flare(EFFECT_LIGHT *state, uint32 flags, uint32 distance,
     EFFECT_LIGHT_FLARE_CONTEXT context;
     uint32 packet, a, b, c, d, e, value, result, x, y, sum, numerator, high, ratio, remaining, size, color, link, i, ordering, start, tail, seed, random;
     FUNCTION_MARKER(0x8008BA8C, "ACE3.BIN");
+    hd_mission_capture_flare(&state->sun_direction, state->sun_disk, flags, (sint32)distance);
     a = state->dir_xy;
     b = state->dir_z;
     context.vector.xy.xy = a;
@@ -4933,6 +4993,7 @@ void effect_light_draw_flare(EFFECT_LIGHT *state, uint32 flags, uint32 distance,
         ordering += 0x3FF8;
         result = effect_light_prepend_chain(mission_ot_span((ordering + 2) & 0xFFFFFFFC, sizeof(uint32)), (ordering + 2) & 3, start, tail, seed);
         frame->packet = packet;
+        hd_mission_exclude_flare_packets(start, packet);
     }
     else
     {
@@ -4950,6 +5011,7 @@ void effect_light_draw_flare(EFFECT_LIGHT *state, uint32 flags, uint32 distance,
         (void)(result);
         return;
     }
+    start = frame->packet;
     ratio = context.ratio;
     if ((sint32)ratio > 2048)
     {
@@ -5008,16 +5070,12 @@ void effect_light_draw_flare(EFFECT_LIGHT *state, uint32 flags, uint32 distance,
         result = (sint32)result >> 14;
         size -= result;
     }
-    if ((sint32)size <= 0)
+    if ((sint32)size > 0)
     {
-        (void)(result);
-        return;
-    }
-    context.power = size;
-    {
+        context.power = size;
         (void)(effect_light_draw_rings(context.center.xy, context.power, frame));
-        return;
     }
+    hd_mission_exclude_flare_packets(start, frame->packet);
 }
 
 void effect_noise_init(EFFECT_NOISE *state)
@@ -5250,6 +5308,13 @@ void effect_layer_draw(EFFECT_FRAME_CONTEXT *frame)
                 context.vertex[1].xy.xy = xyword;
                 context.vertex[2].xy.xy = delta;
                 context.vertex[0].xy.xy = delta;
+                const SVECTOR corners[4] = {
+                    context.source,
+                    {context.vertex[0].xy.x, context.vertex[0].xy.y, (sint16)context.vertex[0].z},
+                    {context.vertex[1].xy.x, context.vertex[1].xy.y, (sint16)context.vertex[1].z},
+                    {context.vertex[2].xy.x, context.vertex[2].xy.y, (sint16)context.vertex[2].z},
+                };
+                hd_mission_capture_weather(layer, params->count - remaining, remaining & 3u, (uint16)opcode, context.base_color, corners);
                 flags = xport_gte_read_control(31);
                 if ((sint32)flags < 0)
                     break;
@@ -5346,6 +5411,7 @@ void effect_layer_draw(EFFECT_FRAME_CONTEXT *frame)
             height += value;
         }
     }
+    hd_mission_add_local_quad_packets(frame->packet, packet);
     frame->packet = packet;
     return;
 }

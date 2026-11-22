@@ -1,4 +1,5 @@
 #include "game_functions.h"
+#include "hd.h"
 
 typedef struct
 {
@@ -2234,6 +2235,7 @@ uint32 effect_draw_noise_overlay(uint32 ordering, uint32 packet, uint32 strength
     restore[3] = 0;
     /* The E2000000 LWL seed has no retained low bits */
     value = effect_light_prepend_chain(mission_ot_span((ordering + 2) & 0xFFFFFFFC, sizeof(uint32)), (ordering + 2) & 3, packet, tail, 0);
+    hd_mission_add_screen_packets(packet, tail + 16);
     return tail + 16;
 }
 
@@ -2264,6 +2266,7 @@ uint32 effect_draw_signed_noise_overlay(uint32 ordering, uint32 packet, uint32 f
     restore[2] = 0xE2000000;
     restore[3] = 0;
     value = effect_light_prepend_chain(mission_ot_span((ordering + 2) & 0xFFFFFFFC, sizeof(uint32)), (ordering + 2) & 3, packet, result, carrier);
+    hd_mission_add_screen_packets(packet, result + 16);
     return result + 16;
 }
 
@@ -2292,6 +2295,7 @@ void effect_update_screen_overlays(EFFECT_FRAME_CONTEXT *frame)
         }
         game_runtime.options.overlay_toggles = (uint16)toggles;
     }
+    const uint32 feedback_begin = frame->packet;
     if ((toggles & 1) != 0)
     {
         first = frame->ot;
@@ -2299,6 +2303,7 @@ void effect_update_screen_overlays(EFFECT_FRAME_CONTEXT *frame)
         result = effect_draw_framebuffer_copy(first - 4, packet, NULL);
         frame->packet = result;
     }
+    hd_mission_set_screen_feedback(feedback_begin, frame->packet);
     result = toggles & 6;
     if (result != 0)
     {

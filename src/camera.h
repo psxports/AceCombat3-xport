@@ -29,6 +29,7 @@ uint32 camera_shot_trail(const GAME_CAMERA_SHOT_CONTEXT *context, GAME_CAMERA_SH
 void camera_shots_set_player(const NATIVE_POSE *source, const uint32 velocity[3]);
 void camera_shots_set_target(uint32 active, const NATIVE_POSE *source, const uint32 velocity[3], uint32 mode);
 void camera_shots_update(void);
+sint32 camera_shot_render_view(uint32 eye[3], QUATF *rotation, uint32 *serial);
 void camera_update(void);
 void camera_vector_angles(const uint32 *vector, uint16 *angles);
 void camera_bind_player(void);

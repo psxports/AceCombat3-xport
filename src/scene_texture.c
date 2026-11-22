@@ -11,9 +11,69 @@ typedef struct
 
 static SCENE_TEXTURE_UPLOADS uploads;
 
+typedef struct
+{
+    PSX_RECT words;
+    uint32 depth;
+} SCENE_TEXTURE_REGION;
+
+static SCENE_TEXTURE_REGION *texture_regions;
+static uint32 texture_region_count, texture_region_capacity;
+static uint32 texture_region_revision;
+
+void scene_texture_release_regions(void)
+{
+    free(texture_regions);
+    texture_regions = NULL;
+    texture_region_count = texture_region_capacity = 0;
+    ++texture_region_revision;
+}
+
+uint32 scene_texture_region_revision(void)
+{
+    return texture_region_revision;
+}
+
 void scene_texture_reset(void)
 {
     memset(&uploads, 0, sizeof(uploads));
+    scene_texture_release_regions();
+}
+
+sint32 scene_texture_find_region(uint32 page, const uint16 *texels, uint32 count, PSX_RECT *region)
+{
+    uint32 depth = (page >> 7) & 3u;
+    if (depth > 2 || !count)
+        return 0;
+    sint32 pixels_per_word = 4 >> depth;
+    sint32 page_x = (sint32)(page & 15u) * 64;
+    sint32 page_y = (sint32)(page & 16u) * 16;
+    for (uint32 i = 0; i < texture_region_count; ++i)
+    {
+        const SCENE_TEXTURE_REGION *image = &texture_regions[i];
+        if (image->depth != depth)
+            continue;
+        sint32 x = (image->words.x - page_x) * pixels_per_word;
+        sint32 y = image->words.y - page_y;
+        sint32 width = image->words.w * pixels_per_word;
+        sint32 height = image->words.h;
+        if (x < 0 || y < 0 || x + width > 256 || y + height > 256)
+            continue;
+        uint32 corner;
+        for (corner = 0; corner < count; ++corner)
+        {
+            sint32 u = texels[corner] & 255u;
+            sint32 v = texels[corner] >> 8;
+            if (u < x || u >= x + width || v < y || v >= y + height)
+                break;
+        }
+        if (corner == count)
+        {
+            *region = (PSX_RECT){(sint16)x, (sint16)y, (sint16)width, (sint16)height};
+            return 1;
+        }
+    }
+    return 0;
 }
 
 uint32 scene_texture_decode_frame(void)
@@ -155,10 +215,47 @@ uint32 scene_texture_decode_frame(void)
     return 1;
 }
 
-
-static uint32 scene_texture_upload_block(PSX_RECT rectangle, const uint8 *pixels)
+static uint32 scene_texture_upload_block(PSX_RECT rectangle, const uint8 *pixels, uint32 depth)
 {
-    return game_upload_image(rectangle, pixels, (size_t)rectangle.w * rectangle.h * 2);
+    uint32 result = game_upload_image(rectangle, pixels, (size_t)rectangle.w * rectangle.h * 2);
+    if ((sint32)result < 0 || rectangle.w <= 0 || rectangle.h <= 0)
+        return result;
+    if (rectangle.x < 0 || rectangle.y < 0 || rectangle.x + rectangle.w > GPU_VRAM_WIDTH || rectangle.y + rectangle.h > GPU_VRAM_HEIGHT)
+    {
+        if (texture_region_count)
+        {
+            texture_region_count = 0;
+            ++texture_region_revision;
+        }
+        return result;
+    }
+    for (uint32 i = 0; i < texture_region_count;)
+    {
+        const PSX_RECT *prior = &texture_regions[i].words;
+        if (depth == texture_regions[i].depth && rectangle.x == prior->x && rectangle.y == prior->y && rectangle.w == prior->w && rectangle.h == prior->h)
+            return result;
+        if (rectangle.x < prior->x + prior->w && prior->x < rectangle.x + rectangle.w && rectangle.y < prior->y + prior->h && prior->y < rectangle.y + rectangle.h)
+        {
+            texture_regions[i] = texture_regions[--texture_region_count];
+            ++texture_region_revision;
+        }
+        else
+            ++i;
+    }
+    if (depth > 2)
+        return result;
+    if (texture_region_count == texture_region_capacity)
+    {
+        uint32 capacity = texture_region_capacity ? texture_region_capacity * 2u : 64u;
+        SCENE_TEXTURE_REGION *regions = realloc(texture_regions, (size_t)capacity * sizeof(*regions));
+        if (!regions)
+            return result;
+        texture_regions = regions;
+        texture_region_capacity = capacity;
+    }
+    texture_regions[texture_region_count++] = (SCENE_TEXTURE_REGION){rectangle, depth};
+    ++texture_region_revision;
+    return result;
 }
 
 void scene_texture_upload_tim(uint32 resource, const uint8 *native_data, size_t native_bytes)
@@ -177,10 +274,16 @@ void scene_texture_upload_tim(uint32 resource, const uint8 *native_data, size_t 
 #endif
     }
     if (image.pixel_data)
-        result = scene_texture_upload_block(image.pixels, image.pixel_data);
+        result = scene_texture_upload_block(image.pixels, image.pixel_data, image.mode & 7u);
     if (image.clut_data)
-        { (void)(uint32)(scene_texture_upload_block(image.clut, image.clut_data)); return; }
-    { (void)(uint32)(result); return; }
+    {
+        (void)(uint32)(scene_texture_upload_block(image.clut, image.clut_data, UINT32_MAX));
+        return;
+    }
+    {
+        (void)(uint32)(result);
+        return;
+    }
 }
 
 uint32 scene_texture_read_tim(const uint8 *source, size_t bytes, GpuTimImage *image)
@@ -205,8 +308,7 @@ void scene_texture_upload_tim_group(uint32 directory, uint32 count, const uint8 
     do
     {
         memcpy(&offset, native_data + 4 + (size_t)index * sizeof(offset), sizeof(offset));
-        if (index >= (count & 0xFFFF) || (offset & 0x80000000) ||
-            offset > native_bytes || native_bytes - offset < 8)
+        if (index >= (count & 0xFFFF) || (offset & 0x80000000) || offset > native_bytes || native_bytes - offset < 8)
             abort();
         resource = directory + offset;
         if (scene_texture_read_tim(native_data + offset, native_bytes - offset, &image) == 0)
@@ -216,9 +318,9 @@ void scene_texture_upload_tim_group(uint32 directory, uint32 count, const uint8 
 #endif
         }
         if (image.pixel_data)
-            scene_texture_upload_block(image.pixels, image.pixel_data);
+            scene_texture_upload_block(image.pixels, image.pixel_data, image.mode & 7u);
         if (image.clut_data)
-            scene_texture_upload_block(image.clut, image.clut_data);
+            scene_texture_upload_block(image.clut, image.clut_data, UINT32_MAX);
         index += 1;
     } while ((sint32)index < (sint32)count);
 }
@@ -233,16 +335,19 @@ void scene_texture_upload_tim_at(const GpuTimImage *image, uint32 pixel_x, uint3
         rectangle = image->clut;
         rectangle.x = (sint16)clut_x;
         rectangle.y = (sint16)clut_y;
-        scene_texture_upload_block(rectangle, image->clut_data);
+        scene_texture_upload_block(rectangle, image->clut_data, UINT32_MAX);
     }
     if (image->pixel_data)
     {
         rectangle = image->pixels;
         rectangle.x = (sint16)pixel_x;
         rectangle.y = (sint16)pixel_y;
-        result = scene_texture_upload_block(rectangle, image->pixel_data);
+        result = scene_texture_upload_block(rectangle, image->pixel_data, image->mode & 7u);
     }
-    { (void)(uint32)(result); return; }
+    {
+        (void)(uint32)(result);
+        return;
+    }
 }
 
 void scene_texture_load_mission_images(uint32 resources, const MISSION_BUNDLE_DIRECTORY *bundle)
@@ -257,9 +362,7 @@ void scene_texture_load_mission_images(uint32 resources, const MISSION_BUNDLE_DI
     for (i = 0; i < textures.count; ++i)
     {
         data = mission_image_directory_at(&textures, i);
-        if (!bundle->data || data < bundle->encoded_base ||
-            data - bundle->encoded_base > bundle->bytes ||
-            bundle->bytes - (data - bundle->encoded_base) < sizeof(uint32))
+        if (!bundle->data || data < bundle->encoded_base || data - bundle->encoded_base > bundle->bytes || bundle->bytes - (data - bundle->encoded_base) < sizeof(uint32))
             abort();
         input_offset = data - bundle->encoded_base;
         input_bytes = bundle->bytes - input_offset;
@@ -272,13 +375,12 @@ void scene_texture_load_mission_images(uint32 resources, const MISSION_BUNDLE_DI
             size_t bytes;
             GpuTimImage image = {0};
             bytes = game_decompress_buffer(input, input_bytes, decoded, sizeof(decoded));
-            if (bytes < 8 || (memcpy(&wire_word_0, decoded, sizeof(wire_word_0)), wire_word_0) != 16 ||
-                !gpu_decode_tim_body(decoded + 4, bytes - 4, &image))
+            if (bytes < 8 || (memcpy(&wire_word_0, decoded, sizeof(wire_word_0)), wire_word_0) != 16 || !gpu_decode_tim_body(decoded + 4, bytes - 4, &image))
                 abort();
             if (image.pixel_data)
-                game_upload_image(image.pixels, image.pixel_data, (size_t)image.pixels.w * image.pixels.h * 2);
+                scene_texture_upload_block(image.pixels, image.pixel_data, image.mode & 7u);
             if (image.clut_data)
-                game_upload_image(image.clut, image.clut_data, (size_t)image.clut.w * image.clut.h * 2);
+                scene_texture_upload_block(image.clut, image.clut_data, UINT32_MAX);
         }
         else
             scene_texture_upload_tim(data, input, input_bytes);
@@ -299,8 +401,7 @@ void scene_texture_load_group(uint32 resource, RESOURCE_ASSET_SOURCE parent)
     FUNCTION_MARKER(0x800ECDA8, "ACE3.BIN");
     buffer_allocation = arena_alloc_backed(0x30000);
     temporary = buffer_allocation.encoded_begin;
-    if (!parent.data || resource < parent.encoded_base || resource - parent.encoded_base > parent.bytes ||
-        parent.bytes - (resource - parent.encoded_base) < sizeof(uint32))
+    if (!parent.data || resource < parent.encoded_base || resource - parent.encoded_base > parent.bytes || parent.bytes - (resource - parent.encoded_base) < sizeof(uint32))
         abort();
     input = parent.data + (resource - parent.encoded_base);
     input_bytes = parent.bytes - (resource - parent.encoded_base);
@@ -339,8 +440,7 @@ void scene_texture_load_image(uint32 resource, RESOURCE_ASSET_SOURCE parent, uin
     FUNCTION_MARKER(0x800ECF88, "ACE3.BIN");
     buffer_allocation = arena_alloc_backed(0x9000);
     temporary = buffer_allocation.encoded_begin;
-    if (!parent.data || resource < parent.encoded_base || resource - parent.encoded_base > parent.bytes ||
-        parent.bytes - (resource - parent.encoded_base) < sizeof(uint32))
+    if (!parent.data || resource < parent.encoded_base || resource - parent.encoded_base > parent.bytes || parent.bytes - (resource - parent.encoded_base) < sizeof(uint32))
         abort();
     input = parent.data + (resource - parent.encoded_base);
     input_bytes = parent.bytes - (resource - parent.encoded_base);
@@ -367,7 +467,10 @@ void scene_texture_load_image(uint32 resource, RESOURCE_ASSET_SOURCE parent, uin
     }
     scene_texture_upload_tim(data, tim_data, tim_bytes);
     DrawSync(0);
-    { (void)(uint32)(arena_set_cursor(temporary)); return; }
+    {
+        (void)(uint32)(arena_set_cursor(temporary));
+        return;
+    }
 }
 
 void scene_texture_load_image_at(const MISSION_IMAGE_DIRECTORY *directory, uint32 index, uint32 x, uint32 y, uint32 clut_x, uint32 clut_y)
@@ -383,9 +486,7 @@ void scene_texture_load_image_at(const MISSION_IMAGE_DIRECTORY *directory, uint3
     FUNCTION_MARKER(0x800ED000, "ACE3.BIN");
     resource = mission_image_directory_at(directory, index);
     temporary = arena_alloc(0x9000);
-    if (!directory->data || resource < directory->encoded_base ||
-        resource - directory->encoded_base > directory->data_bytes ||
-        directory->data_bytes - (resource - directory->encoded_base) < 16)
+    if (!directory->data || resource < directory->encoded_base || resource - directory->encoded_base > directory->data_bytes || directory->data_bytes - (resource - directory->encoded_base) < 16)
         abort();
     offset = resource - directory->encoded_base;
     input = directory->data + offset;
@@ -402,7 +503,10 @@ void scene_texture_load_image_at(const MISSION_IMAGE_DIRECTORY *directory, uint3
     }
     scene_texture_upload_tim_at(&image, (uint32)(sint32)(sint16)x, (uint32)(sint32)(sint16)y, (uint32)(sint32)(sint16)clut_x, (uint32)(sint32)(sint16)clut_y);
     DrawSync(0);
-    { (void)(uint32)(arena_set_cursor(temporary)); return; }
+    {
+        (void)(uint32)(arena_set_cursor(temporary));
+        return;
+    }
 }
 
 void scene_texture_load_group_sized(uint32 resource, uint32 bytes, RESOURCE_ASSET_SOURCE parent, uint32 header_limited)
@@ -416,8 +520,7 @@ void scene_texture_load_group_sized(uint32 resource, uint32 bytes, RESOURCE_ASSE
     FUNCTION_MARKER(0x800ECE38, "ACE3.BIN");
     buffer_allocation = arena_alloc_backed(bytes);
     temporary = buffer_allocation.encoded_begin;
-    if (!parent.data || resource < parent.encoded_base || resource - parent.encoded_base > parent.bytes ||
-        parent.bytes - (resource - parent.encoded_base) < sizeof(uint32))
+    if (!parent.data || resource < parent.encoded_base || resource - parent.encoded_base > parent.bytes || parent.bytes - (resource - parent.encoded_base) < sizeof(uint32))
         abort();
     input = parent.data + (resource - parent.encoded_base);
     input_bytes = parent.bytes - (resource - parent.encoded_base);
@@ -458,8 +561,7 @@ uint32 scene_texture_unpack_tim_group(uint32 data, uint32 header, RESOURCE_ASSET
         abort();
     const uint8 *ulz_input = parent.data + (data - parent.encoded_base);
     uint32 output_offset = header - parent.encoded_base;
-    if (backing.buffer.data != parent.data || backing.encoded_begin != parent.encoded_base ||
-        header < parent.encoded_base || output_offset >= backing.buffer.bytes)
+    if (backing.buffer.data != parent.data || backing.encoded_begin != parent.encoded_base || header < parent.encoded_base || output_offset >= backing.buffer.bytes)
         abort();
     uint8 *ulz_output = backing.buffer.data + output_offset;
     size_t native_group_bytes = backing.buffer.bytes - output_offset;
@@ -471,7 +573,6 @@ uint32 scene_texture_unpack_tim_group(uint32 data, uint32 header, RESOURCE_ASSET
     return result;
 }
 
-
 void title_texture_upload_image(uint32 resource, const uint8 *data, size_t bytes)
 {
     uint32 scratch;
@@ -480,7 +581,10 @@ void title_texture_upload_image(uint32 resource, const uint8 *data, size_t bytes
     scratch = arena_alloc(0x10000);
     scene_texture_upload_tim(resource, data, bytes);
     DrawSync(0);
-    { (void)(uint32)(arena_set_cursor(scratch)); return; }
+    {
+        (void)(uint32)(arena_set_cursor(scratch));
+        return;
+    }
 }
 
 void title_texture_upload_group(const uint8 *input, size_t resource_bytes)
@@ -508,9 +612,9 @@ void title_texture_upload_group(const uint8 *input, size_t resource_bytes)
         if (offset > bytes || !scene_texture_read_tim(decoded + offset, bytes - offset, &image))
             abort();
         if (image.pixel_data)
-            game_upload_image(image.pixels, image.pixel_data, (size_t)image.pixels.w * image.pixels.h * 2);
+            scene_texture_upload_block(image.pixels, image.pixel_data, image.mode & 7u);
         if (image.clut_data)
-            game_upload_image(image.clut, image.clut_data, (size_t)image.clut.w * image.clut.h * 2);
+            scene_texture_upload_block(image.clut, image.clut_data, UINT32_MAX);
     }
     DrawSync(0);
     free(decoded);

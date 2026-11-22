@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 typedef struct
 {
@@ -24,7 +25,7 @@ typedef union
 typedef struct
 {
     uint32 mask;
-    SCENE_LIGHT_XY source[5][2], screen[5][2];
+    SCENE_LIGHT_XY source[HD_SKY_HORIZON_ROWS][2], screen[HD_SKY_HORIZON_ROWS][2];
     uint32 depth_or_code[7];
     uint32 area[5][4];
     SCENE_LIGHT_XY bounds[4];
@@ -41,7 +42,7 @@ typedef char scene_light_frame_publication_layout[sizeof(SCENE_LIGHT_FRAME_PUBLI
 
 enum
 {
-    SKY_RING_SEGMENTS = 24,
+    SKY_RING_SEGMENTS = HD_SKY_DOME_SEGMENTS,
     SKY_RING_VERTICES = SKY_RING_SEGMENTS + 1
 };
 
@@ -72,8 +73,8 @@ typedef char sky_publication_layout[sizeof(SKY_PASS_PUBLICATION) == 28 && offset
 
 enum
 {
-    MODE_FOUR_RING_POINTS = 20,
-    MODE_FOUR_SLICE_POINTS = 16
+    MODE_FOUR_RING_POINTS = HD_SKY_TUNNEL_POINTS,
+    MODE_FOUR_SLICE_POINTS = HD_SKY_SLICE_POINTS
 };
 
 typedef struct
@@ -195,7 +196,7 @@ static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CON
 static void scene_light_emit_layers(SCENE_LIGHT_CONTEXT_PUBLICATION *context, SCENE_LIGHT_PASS *pass, uint32 *packet_cursor, const SCENE_LIGHT_PROJECTION *projection);
 static void scene_light_emit_noise(uint32 *packet_cursor, SCENE_LIGHT_CONTEXT_PUBLICATION *context, uint32 count);
 static void scene_light_emit_visible_band(uint32 *packet_cursor, SCENE_LIGHT_CONTEXT_PUBLICATION *context, uint32 index, const SCENE_LIGHT_PROJECTION *projection, const SCENE_LIGHT_PASS *pass);
-static void scene_light_initialize_projection(SKY_PASS_PUBLICATION *state, SCENE_LIGHT_CONTEXT_PUBLICATION *context, SCENE_LIGHT_PASS *pass, SCENE_LIGHT_PROJECTION *projection);
+static void scene_light_initialize_projection(SKY_PASS_PUBLICATION *state, SCENE_LIGHT_CONTEXT_PUBLICATION *context, SCENE_LIGHT_PASS *pass, SCENE_LIGHT_PROJECTION *projection, uint32 mode);
 static void scene_light_measure_projected_areas(SCENE_LIGHT_PROJECTION *projection);
 static void scene_light_project_rows(SCENE_LIGHT_PROJECTION *projection, uint32 count);
 static void scene_light_update_colors(SCENE_LIGHT_PASS *pass);
@@ -204,7 +205,7 @@ static void scene_sky_mode_four_draw_rings(MODE_FOUR_SCRATCH_PUBLICATION *contex
 static void scene_sky_mode_four_draw_slices(MODE_FOUR_SCRATCH_PUBLICATION *context, const uint32 *camera_position, uint16 camera_distance, uint32 *packet_cursor);
 static void scene_sky_mode_four_project_ring(const uint32 *radial, MODE_FOUR_VERTEX *out, uint32 distance);
 static void scene_sky_mode_four_project_slice(const uint32 *origin, MODE_FOUR_VERTEX *out, uint32 step);
-static void scene_sky_project_ring(SKY_RING_VERTEX *ring, const uint32 *radial, uint32 level);
+static void scene_sky_project_ring(SKY_RING_VERTEX *ring, const uint32 *radial, uint32 level, SVECTOR *points);
 
 uint32 scene_light_draw_pass(uint32 ordering, uint32 packet)
 {
@@ -226,12 +227,25 @@ uint32 scene_light_draw_pass(uint32 ordering, uint32 packet)
     projection = selective_projection ? scratch_projection : &staging;
     if (!selective_projection)
         memcpy(projection, scratch_projection, sizeof(*projection));
-    scene_light_initialize_projection(state, context, &pass, projection);
+    scene_light_initialize_projection(state, context, &pass, projection, 1);
     mode = (sint16)game_runtime.selection.mission;
     pass.mission_six = mode == 6;
     context->light.mission_six = pass.mission_six;
     scene_light_update_colors(&pass);
     count = scene_light_build_horizon(&pass, projection);
+    uint32 bands = (1u << (count + 1u)) - 1u;
+    if (count == HD_SKY_HORIZON_ROWS && !pass.horizon_extension)
+        bands &= ~(1u << count);
+    uint32 gradients = 0x0Eu;
+    if (pass.mission_six && count == HD_SKY_HORIZON_ROWS)
+    {
+        gradients |= 0x10u;
+    }
+    uint32 colors[6];
+    memcpy(colors, pass.colors, sizeof(colors));
+    if (gradients & 0x10u)
+        colors[4] = colors[5];
+    hd_mission_capture_horizon_bands(count, bands, gradients, colors);
     scene_light_project_rows(projection, count);
     scene_light_measure_projected_areas(projection);
     scene_light_emit_layers(context, &pass, &packet_cursor, projection);
@@ -268,6 +282,7 @@ uint32 scene_light_draw_pass(uint32 ordering, uint32 packet)
     value = effect_light_prepend_chain(mission_ot_span((ordering + 2) & 0xFFFFFFFC, sizeof(uint32)), (ordering + 2) & 3, packet, tail, seed);
     state->cursor = tail + 8;
     effect_light.flags = (uint32)(0);
+    hd_mission_set_sky_packets(packet, tail + 8);
     return tail + 8;
 }
 
@@ -277,6 +292,9 @@ static void scene_light_draw_sky_layer(SCENE_LIGHT_CONTEXT_PUBLICATION *context,
     uint32 projected[2];
     uint32 color, height, distance, intensity, wide, page, a, b, c, d, e, angle, span, value, offset, packet, remaining, column, active, visible, x, y, u, v, next, original, result, early;
     FUNCTION_MARKER(0x80095930, "ACE3.BIN");
+    hd_mission_capture_panorama_source(game_runtime.scene_assets.environment.horizon_height,
+                                      game_runtime.scene_assets.environment.horizon_color,
+                                      game_runtime.scene_assets.environment.wide_horizon);
     color = game_runtime.scene_assets.environment.horizon_color;
     height = (uint32)pass->camera_position[1];
     wide = game_runtime.scene_assets.environment.wide_horizon;
@@ -317,6 +335,7 @@ static void scene_light_draw_sky_layer(SCENE_LIGHT_CONTEXT_PUBLICATION *context,
     value = (uint16)rsin(((angle << 2)) >> 2) << 2;
     band_x = value;
     value = rcos(((angle << 2)) >> 2) << 2;
+    SVECTOR previous[2] = {{(sint16)band_x, (sint16)band_y[0], (sint16)value}, {(sint16)band_x, (sint16)band_y[1], (sint16)value}};
     a = (uint32)band_x | ((uint32)band_y[0] << 16);
     xport_gte_write_data(0, a);
     a = (uint32)band_x | ((uint32)band_y[1] << 16);
@@ -341,6 +360,9 @@ static void scene_light_draw_sky_layer(SCENE_LIGHT_CONTEXT_PUBLICATION *context,
         value = (uint16)rsin(((angle << 2)) >> 2) << 2;
         band_x = value;
         value = rcos(((angle << 2)) >> 2) << 2;
+        const SVECTOR corners[4] = {previous[0], {(sint16)band_x, (sint16)band_y[0], (sint16)value}, previous[1], {(sint16)band_x, (sint16)band_y[1], (sint16)value}};
+        previous[0] = corners[1];
+        previous[1] = corners[3];
         a = (uint32)band_x | ((uint32)band_y[0] << 16);
         xport_gte_write_data(0, a);
         a = (uint32)band_x | ((uint32)band_y[1] << 16);
@@ -424,6 +446,7 @@ static void scene_light_draw_sky_layer(SCENE_LIGHT_CONTEXT_PUBLICATION *context,
         quad->p[1].xy.xy = value;
         value = projected[1];
         quad->p[3].xy.xy = value;
+        hd_mission_capture_sky_panorama(packet, corners);
         packet = next;
         --remaining;
     }
@@ -459,6 +482,7 @@ static void scene_light_draw_sky_layer(SCENE_LIGHT_CONTEXT_PUBLICATION *context,
 static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CONTEXT_PUBLICATION *context, uint32 index, const SCENE_LIGHT_PROJECTION *projection, const SCENE_LIGHT_PASS *pass)
 {
     uint32 polygon[SCENE_LIGHT_POLYGON_CAPACITY + SCENE_LIGHT_POLYGON_COLOR_OFFSET];
+    uint8 endpoints[SCENE_LIGHT_POLYGON_CAPACITY];
     uint32 *vertices = polygon;
     uint32 *colors = polygon + SCENE_LIGHT_POLYGON_COLOR_OFFSET;
     uint32 current_color, previous_color, first, second, area, value, count, corner, low0, low1;
@@ -506,6 +530,7 @@ static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CON
             }
             else
                 colors[count] = previous_color;
+            endpoints[count] = 0;
             ++count;
         }
         if (low0 == 9)
@@ -513,6 +538,7 @@ static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CON
             value = projection->screen[index - 1][1].word;
             colors[count] = previous_color;
             vertices[count] = value;
+            endpoints[count] = (uint8)(2 * index);
             ++count;
         }
         if (low1 == 9)
@@ -520,6 +546,7 @@ static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CON
             value = projection->screen[index][1].word;
             colors[count] = current_color;
             vertices[count] = value;
+            endpoints[count] = (uint8)(2 * index + 2);
             ++count;
         }
         if (low1 == 6)
@@ -527,6 +554,7 @@ static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CON
             value = projection->screen[index][0].word;
             colors[count] = current_color;
             vertices[count] = value;
+            endpoints[count] = (uint8)(2 * index + 1);
             ++count;
         }
         if (low0 == 6)
@@ -534,6 +562,7 @@ static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CON
             value = projection->screen[index - 1][0].word;
             colors[count] = previous_color;
             vertices[count] = value;
+            endpoints[count] = (uint8)(2 * index - 1);
             ++count;
         }
         first = ((sint32)first >> 2);
@@ -566,6 +595,7 @@ static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CON
         value = colors[count - 2];
         quad->p[3].rgbc.rgbc = value;
         value = vertices[count - 2];
+        hd_mission_capture_horizon_packet(packet, (uint8[4]){endpoints[0], endpoints[count - 3], endpoints[count - 1], endpoints[count - 2]});
         count -= 2;
         quad->p[3].xy.xy = value;
     }
@@ -588,6 +618,7 @@ static void scene_light_emit_clipped_band(uint32 *packet_cursor, SCENE_LIGHT_CON
     triangle->p[2].rgbc.rgbc = value;
     value = vertices[2];
     triangle->p[2].xy.xy = value;
+    hd_mission_capture_horizon_packet(packet, (uint8[4]){endpoints[0], endpoints[1], endpoints[2]});
     {
         (void)(uint32)(value);
         return;
@@ -605,8 +636,8 @@ static void scene_light_emit_noise(uint32 *packet_cursor, SCENE_LIGHT_CONTEXT_PU
     FUNCTION_MARKER(0x80095CB8, "ACE3.BIN");
     if ((sint32)count <= 0)
         return;
-    if ((sint32)count >= 257)
-        count = 256;
+    if ((sint32)count > HD_SKY_NOISE_POINTS)
+        count = HD_SKY_NOISE_POINTS;
     a = ((uint32)(uint16)game_runtime.mission_matrices.camera.m[0][0] | ((uint32)(uint16)game_runtime.mission_matrices.camera.m[0][1] << 16));
     b = ((uint32)(uint16)game_runtime.mission_matrices.camera.m[0][2] | ((uint32)(uint16)game_runtime.mission_matrices.camera.m[1][0] << 16));
     xport_gte_write_control(0, a);
@@ -643,6 +674,7 @@ static void scene_light_emit_noise(uint32 *packet_cursor, SCENE_LIGHT_CONTEXT_PU
     xport_gte_execute(0x780010);
     z = 0 - z;
     base_z = z;
+    hd_mission_begin_sky_noise(start, (sint32)base_x, (sint32)base_y, (sint32)base_z, (sint32)scale / 4096.0f);
     sample_x = (uint16)((x & 0x1FFF) - 0x1000);
     sample_y = (uint16)((y & 0x1FFF) - 0x1000);
     sample_z = (uint16)((z & 0x1FFF) - 0x1000);
@@ -665,6 +697,8 @@ static void scene_light_emit_noise(uint32 *packet_cursor, SCENE_LIGHT_CONTEXT_PU
     used = 0;
     for (index = 0; index < count; ++index)
     {
+        const SVECTOR source = {(sint16)sample_x, (sint16)sample_y, (sint16)sample_z};
+        hd_mission_capture_sky_noise_point(index, &source);
         value = (uint32)sample_x | ((uint32)sample_y << 16);
         xport_gte_write_data(0, value);
         value = sample_z;
@@ -717,6 +751,7 @@ static void scene_light_emit_noise(uint32 *packet_cursor, SCENE_LIGHT_CONTEXT_PU
         dot->rgbc.rgbc = value;
         if ((index & 15) == 0)
             dot->rgbc.r = (uint8)channel;
+        hd_mission_exclude_sky_noise_command(point);
     }
     /* publish the last generated point and the original base vector */
     SKY_NOISE_PUBLICATION *published = &context->noise;
@@ -773,7 +808,7 @@ static void scene_light_blend_color(uint32 *native_color, uint32 target, uint32 
     }
 }
 
-static void scene_light_initialize_projection(SKY_PASS_PUBLICATION *state, SCENE_LIGHT_CONTEXT_PUBLICATION *context, SCENE_LIGHT_PASS *pass, SCENE_LIGHT_PROJECTION *projection)
+static void scene_light_initialize_projection(SKY_PASS_PUBLICATION *state, SCENE_LIGHT_CONTEXT_PUBLICATION *context, SCENE_LIGHT_PASS *pass, SCENE_LIGHT_PROJECTION *projection, uint32 mode)
 {
     MATRIX rotation = {0};
     uint16 rotation_angles[3];
@@ -789,6 +824,7 @@ static void scene_light_initialize_projection(SKY_PASS_PUBLICATION *state, SCENE
     rotation_angles[2] = pass->camera_angles[2];
     game_build_rotation_via_gte(&rotation, rotation_angles);
     SetRotMatrix(&rotation);
+    hd_mission_begin_horizon(rotation_angles, pass->camera_distance, mode);
     /* retain the camera lanes and rotation bytes for overlapping scratchpad users */
     for (row = 0; row < 3; ++row)
     {
@@ -836,6 +872,8 @@ static void scene_light_project_rows(SCENE_LIGHT_PROJECTION *projection, uint32 
     for (index = 0; (sint32)index < (sint32)count; ++index)
     {
         z = projection->depth_or_code[index];
+        const SCENE_LIGHT_XY *ends = projection->source[index];
+        hd_mission_capture_horizon_row(index, (SVECTOR[2]){{(sint16)ends[0].half[0], (sint16)ends[0].half[1], (sint16)z}, {(sint16)ends[1].half[0], (sint16)ends[1].half[1], (sint16)z}});
         value = projection->source[index][0].word;
         xport_gte_write_data(0, value);
         value = projection->source[index][1].word;
@@ -1157,6 +1195,7 @@ static void scene_light_emit_layers(SCENE_LIGHT_CONTEXT_PUBLICATION *context, SC
         value = projection->bounds[0].word;
         fill->wh = 0xF00140;
         fill->p[0].xy = value;
+        hd_software_expect_clear();
         *packet_cursor = next;
     }
     if (extra)
@@ -1166,6 +1205,7 @@ static void scene_light_emit_layers(SCENE_LIGHT_CONTEXT_PUBLICATION *context, SC
 static void scene_light_emit_visible_band(uint32 *packet_cursor, SCENE_LIGHT_CONTEXT_PUBLICATION *context, uint32 index, const SCENE_LIGHT_PROJECTION *projection, const SCENE_LIGHT_PASS *pass)
 {
     uint32 vertices[SCENE_LIGHT_POLYGON_CAPACITY];
+    uint8 endpoints[SCENE_LIGHT_POLYGON_CAPACITY];
     uint32 count, corner, first, second, low0, low1, value, packet, next, color, quad_color, triangle_color;
     FUNCTION_MARKER(0x80095298, "ACE3.BIN");
     count = 0;
@@ -1179,30 +1219,35 @@ static void scene_light_emit_visible_band(uint32 *packet_cursor, SCENE_LIGHT_CON
         {
             value = projection->bounds[corner].word;
             vertices[count] = value;
+            endpoints[count] = 0;
             ++count;
         }
         if (low0 == 9)
         {
             value = projection->screen[index - 1][1].word;
             vertices[count] = value;
+            endpoints[count] = (uint8)(2 * index);
             ++count;
         }
         if (low1 == 9)
         {
             value = projection->screen[index][1].word;
             vertices[count] = value;
+            endpoints[count] = (uint8)(2 * index + 2);
             ++count;
         }
         if (low1 == 6)
         {
             value = projection->screen[index][0].word;
             vertices[count] = value;
+            endpoints[count] = (uint8)(2 * index + 1);
             ++count;
         }
         if (low0 == 6)
         {
             value = projection->screen[index - 1][0].word;
             vertices[count] = value;
+            endpoints[count] = (uint8)(2 * index - 1);
             ++count;
         }
         first = ((sint32)first >> 2);
@@ -1232,6 +1277,7 @@ static void scene_light_emit_visible_band(uint32 *packet_cursor, SCENE_LIGHT_CON
         value = vertices[count - 3];
         quad->p[1].xy = value;
         value = vertices[count - 1];
+        hd_mission_capture_horizon_packet(packet, (uint8[4]){endpoints[0], endpoints[count - 3], endpoints[count - 1], endpoints[count - 2]});
         count -= 2;
         quad->p[2].xy = value;
         value = vertices[count];
@@ -1251,6 +1297,7 @@ static void scene_light_emit_visible_band(uint32 *packet_cursor, SCENE_LIGHT_CON
     triangle->p[1].xy = value;
     value = vertices[2];
     triangle->p[2].xy = value;
+    hd_mission_capture_horizon_packet(packet, (uint8[4]){endpoints[0], endpoints[1], endpoints[2]});
     {
         (void)(uint32)(value);
         return;
@@ -1374,6 +1421,7 @@ static void scene_light_draw_horizon_bands(uint32 *packet_cursor, SCENE_LIGHT_CO
     result = projection->bounds[0].word;
     fill->wh = 0x00F00140;
     fill->p[0].xy = result;
+    hd_software_expect_clear();
     *packet_cursor = next;
     {
         (void)(uint32)(result);
@@ -1404,8 +1452,10 @@ uint32 scene_light_draw_horizon_pass(uint32 ordering, uint32 packet)
     projection = selective_projection ? scratch_projection : &staging;
     if (!selective_projection)
         memcpy(projection, scratch_projection, sizeof(*projection));
-    scene_light_initialize_projection(published, context, &pass, projection);
+    scene_light_initialize_projection(published, context, &pass, projection, 2);
     scene_light_build_horizon_rows(&pass, projection);
+    const uint32 bands = (pass.colors[4] >> 24) ? 0x04u : 0x1Fu;
+    hd_mission_capture_horizon_bands(4, bands, 0x0Au, pass.colors);
     scene_light_project_rows(projection, 4);
     scene_light_measure_projected_areas(projection);
     scene_light_draw_horizon_bands(&packet_cursor, context, projection, &pass);
@@ -1446,14 +1496,15 @@ uint32 scene_light_draw_horizon_pass(uint32 ordering, uint32 packet)
     }
     published->cursor = tail + 8;
     effect_light.flags = (uint32)(0);
+    hd_mission_set_sky_packets(packet, tail + 8);
     return tail + 8;
 }
 
-static void scene_sky_project_ring(SKY_RING_VERTEX *ring, const uint32 *radial, uint32 level)
+static void scene_sky_project_ring(SKY_RING_VERTEX *ring, const uint32 *radial, uint32 level, SVECTOR *points)
 {
     uint32 cosine, scale, negative, z, index, a, b, product, packed, flags, value;
     FUNCTION_MARKER(0x8009757C, "ACE3.BIN");
-    if ((sint32)level < 9)
+    if ((sint32)level < HD_SKY_DOME_LEVELS)
     {
         cosine = rcos(level * 100);
         scale = level * 508;
@@ -1473,6 +1524,7 @@ static void scene_sky_project_ring(SKY_RING_VERTEX *ring, const uint32 *radial, 
         b = (sint16)radial[index];
         b = scale * (0 - b);
         packed = ((uint32)((sint32)product >> 12) & 0xFFFF) | ((uint32)((sint32)b >> 12) << 16);
+        points[index] = (SVECTOR){(sint16)packed, (sint16)(packed >> 16), (sint16)z};
         xport_gte_write_data(0, packed);
         xport_gte_write_data(1, z);
         a = (sint32)product >> 16;
@@ -1487,17 +1539,33 @@ static void scene_sky_project_ring(SKY_RING_VERTEX *ring, const uint32 *radial, 
         {
             value = xport_gte_read_data(14);
             ring[index].screen = value;
-            xport_gte_write_data(1, negative);
-            xport_gte_execute(0x108041B);
             value = game_screen_clip(ring[index].screen);
             ring[index].flags = value;
-            value = xport_gte_read_data(22);
-            ring[index].color = value;
         }
+        xport_gte_write_data(1, negative);
+        xport_gte_execute(0x108041B);
+        ring[index].color = xport_gte_read_data(22);
         index += 1;
     } while (index < SKY_RING_SEGMENTS);
     ring[SKY_RING_SEGMENTS] = ring[0];
+    points[SKY_RING_SEGMENTS] = points[0];
     return;
+}
+
+static void scene_sky_capture_dome_texture(const SVECTOR *points, const SKY_RING_VERTEX *const *ring, const uint32 *colors, uint32 count)
+{
+    const SKY_RING_VERTEX *a = ring[count - 2u], *b = ring[count - 1u];
+    const sint32 negative_u = (sint16)a->u + (sint16)b->u < 0;
+    const sint32 negative_v = (sint16)a->v + (sint16)b->v < 0;
+    const uint16 page = (uint16)(168 + (negative_u ? 0 : 2) + (negative_v ? 0 : 4));
+    uint16 uv[4];
+    for (uint32 i = 0; i < count; ++i)
+    {
+        const uint8 u = (uint8)((ring[i] ? ring[i]->u : 0u) + (negative_u ? 255u : 0u));
+        const uint8 v = (uint8)((ring[i] ? ring[i]->v : 0u) + (negative_v ? 255u : 0u));
+        uv[i] = u | (uint16)(v << 8u);
+    }
+    hd_mission_capture_sky_dome_face(points, colors, uv, count, page, 0x3ff0u, 0);
 }
 
 static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *context)
@@ -1507,10 +1575,13 @@ static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *co
     uint32 center_screen = 0, center_color;
     uint32 *radial = context->radial;
     SKY_RING_VERTEX(*rings)[SKY_RING_VERTICES] = context->vertices;
+    SVECTOR points[2][SKY_RING_VERTICES];
+    const SVECTOR center = {0, 0, 0xC00};
     SKY_RING_VERTEX *old_ring, *new_ring;
     uint32 a, b, c, index, value, flags, center_flag, packet, fields, link, old_flag, prior_old, new_flag, prior_new, code, offset_x, offset_y, sum_x, sum_y, level, cursor, end;
     FUNCTION_MARKER(0x800976F8, "ACE3.BIN");
     rotation_build(&rotation, angles);
+    hd_mission_begin_sky_dome(&rotation, (uint16)xport_gte_read_control(26));
     MulMatrix0(&game_runtime.mission_lighting.directions, &rotation, &light);
     SetLightMatrix(&light);
     SetMulMatrix(&game_runtime.mission_matrices.view, &rotation);
@@ -1544,14 +1615,21 @@ static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *co
     else
     {
         center_screen = xport_gte_read_data(14);
-        xport_gte_write_data(0, 0);
-        xport_gte_write_data(1, -4096);
-        xport_gte_execute(0x108041B);
         center_flag = game_screen_clip(center_screen);
-        center_color = xport_gte_read_data(22);
     }
+    xport_gte_write_data(0, 0);
+    xport_gte_write_data(1, -4096);
+    xport_gte_execute(0x108041B);
+    center_color = xport_gte_read_data(22);
     xport_gte_write_data(6, 0x3C838383);
-    scene_sky_project_ring(rings[0], radial, 1);
+    scene_sky_project_ring(rings[0], radial, 1, points[0]);
+    for (uint32 i = 0; i < SKY_RING_SEGMENTS; ++i)
+    {
+        const SKY_RING_VERTEX *ring[3] = {NULL, &rings[0][i], &rings[0][i + 1u]};
+        const SVECTOR face[3] = {center, points[0][i], points[0][i + 1u]};
+        const uint32 colors[3] = {center_color, ring[1]->color, ring[2]->color};
+        scene_sky_capture_dome_texture(face, ring, colors, 3);
+    }
     if (center_flag != 0xFFFFFFFF)
     {
         index = 0;
@@ -1618,6 +1696,8 @@ static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *co
     {
         new_ring = rings[(level + 1) & 1];
         old_ring = rings[level & 1];
+        const SVECTOR *inner = points[(level + 1) & 1];
+        SVECTOR *outer = points[level & 1];
         if (level == 7)
         {
             xport_gte_write_control(13, 0x500);
@@ -1628,7 +1708,7 @@ static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *co
             xport_gte_write_control(19, 0x924);
             xport_gte_write_data(6, 0x3AA06858);
         }
-        scene_sky_project_ring(old_ring, radial, level + 1);
+        scene_sky_project_ring(old_ring, radial, level + 1, outer);
         index = 0;
         fields = packet + 49;
         link = (packet << 8) + 0x3400;
@@ -1636,6 +1716,10 @@ static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *co
         old_flag = old_ring[0].flags;
         do
         {
+            const SKY_RING_VERTEX *ring[4] = {&new_ring[index], &new_ring[index + 1u], &old_ring[index], &old_ring[index + 1u]};
+            const SVECTOR face[4] = {inner[index], inner[index + 1u], outer[index], outer[index + 1u]};
+            const uint32 colors[4] = {ring[0]->color, ring[1]->color, level < 7 ? ring[2]->color : 0, level < 7 ? ring[3]->color : 0};
+            scene_sky_capture_dome_texture(face, ring, colors, 4);
             prior_new = new_flag;
             prior_old = old_flag;
             new_flag = new_ring[index + 1].flags;
@@ -1711,7 +1795,7 @@ static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *co
             index += 1;
         } while (index < SKY_RING_SEGMENTS);
         level += 1;
-    } while (level < 8);
+    } while (level < HD_SKY_DOME_LEVELS - 1);
     end = packet + 8;
     old_ring = rings[0];
     new_ring = rings[1];
@@ -1724,6 +1808,9 @@ static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *co
     do
     {
         prior_old = old_flag;
+        const SVECTOR face[4] = {points[0][index], points[0][index + 1u], points[1][index], points[1][index + 1u]};
+        const uint32 colors[4] = {0, 0, new_ring[index].color, new_ring[index + 1u].color};
+        hd_mission_capture_sky_dome_face(face, colors, NULL, 4, 0, 0, 2);
         prior_new = new_flag;
         old_flag = old_ring[index + 1].flags;
         new_flag = new_ring[index + 1].flags;
@@ -1751,12 +1838,17 @@ static void scene_sky_draw_rings(uint32 *packet_cursor, SKY_RING_PUBLICATION *co
         index += 1;
     } while (index < SKY_RING_SEGMENTS);
     packet = end;
-    scene_sky_project_ring(old_ring, radial, 9);
+    scene_sky_project_ring(old_ring, radial, HD_SKY_DOME_LEVELS, points[0]);
     index = 0;
     new_flag = new_ring[0].flags;
     old_flag = old_ring[0].flags;
     do
     {
+        const SVECTOR face[4] = {points[0][index], points[0][index + 1u], points[1][index], points[1][index + 1u]};
+        const uint32 shade[4] = {0x010101u, 0x010101u, 0x939393u, 0x939393u};
+        const uint32 colors[4] = {0x010101u, 0x010101u, new_ring[index].color, new_ring[index + 1u].color};
+        hd_mission_capture_sky_dome_face(face, shade, NULL, 4, 0, 0, 3);
+        hd_mission_capture_sky_dome_face(face, colors, NULL, 4, 0, 0, 2);
         prior_new = new_flag;
         prior_old = old_flag;
         new_flag = new_ring[index + 1].flags;
@@ -1823,6 +1915,7 @@ uint32 scene_geometry_draw_sky_mode_three(uint32 ordering, uint32 packet)
     fill->p[0].xy = 0xFF88FF60;
     fill->wh = 0x00F00140;
     fill->rgbc.rgbc = 0x60000000;
+    hd_software_expect_clear();
     value = game_runtime.camera_view.pose.angles[0];
     published->angles[0] = (uint16)value;
     value = game_runtime.camera_view.pose.angles[1];
@@ -1832,7 +1925,9 @@ uint32 scene_geometry_draw_sky_mode_three(uint32 ordering, uint32 packet)
     value = game_runtime.camera_proj.distance;
     published->distance = (uint16)value;
     scene_light_emit_noise(&cursor, context, 256);
+    const uint32 dome_first = cursor;
     scene_sky_draw_rings(&cursor, &scratch->context.rings);
+    hd_mission_set_sky_dome_range(dome_first, cursor);
     published->cursor = cursor;
     flags = effect_light.flags;
     mode = (flags & 4) != 0;
@@ -1865,6 +1960,7 @@ uint32 scene_geometry_draw_sky_mode_three(uint32 ordering, uint32 packet)
         ((P_TAG *)ordering_word)->addr = packet & 0xFFFFFF;
     }
     effect_light.flags = (uint32)(0);
+    hd_mission_set_sky_packets(packet, tail + 8);
     return tail + 8;
 }
 
@@ -1987,6 +2083,7 @@ static void scene_sky_mode_four_draw_rings(MODE_FOUR_SCRATCH_PUBLICATION *contex
     value = rcos((((ticks << 7) & 0x3F80)) >> 2);
     height = (sint16)camera_distance;
     focus = (uint32)((sint32)(value + 4096) / 64) + 128;
+    hd_mission_begin_sky_tunnel(ticks, focus);
     xport_gte_write_control(26, focus);
     context->work.ring.focus = focus << 11;
     scene_geometry_set_depth_cue(10000, 20000, height);
@@ -2008,7 +2105,7 @@ static void scene_sky_mode_four_draw_rings(MODE_FOUR_SCRATCH_PUBLICATION *contex
     packet = *packet_cursor;
     scene_sky_mode_four_project_ring(radial, rings[0], distance);
     row = 0;
-    distance -= 1024;
+    distance -= HD_SKY_TUNNEL_SPACING;
     do
     {
         new_buffer = rings[(row + 1) & 1];
@@ -2053,8 +2150,8 @@ static void scene_sky_mode_four_draw_rings(MODE_FOUR_SCRATCH_PUBLICATION *contex
             index += 1;
         } while (index < MODE_FOUR_RING_POINTS);
         row += 1;
-        distance -= 1024;
-    } while (row < 24);
+        distance -= HD_SKY_TUNNEL_SPACING;
+    } while (row < HD_SKY_TUNNEL_ROWS);
     *packet_cursor = packet;
     a = saved_rotation[0];
     b = saved_rotation[1];
@@ -2098,6 +2195,7 @@ uint32 scene_geometry_draw_sky_mode_four(uint32 ordering, uint32 packet)
     if ((sint32)intensity < 1838)
         intensity = 1838;
     cursor = ui_draw_framebuffer_feedback(ordering - 0x3FFC, packet, NULL, intensity);
+    hd_mission_set_feedback_packets(packet, cursor);
     DR_STP *mask = mission_packet_span(cursor, 8);
     start = cursor + 8;
     DR_TPAGE *shade = mission_packet_span(start, sizeof(*shade));
@@ -2131,8 +2229,10 @@ uint32 scene_geometry_draw_sky_mode_four(uint32 ordering, uint32 packet)
     c = (uint32)game_runtime.mission_matrices.view.t[2];
     xport_gte_write_control(6, b);
     xport_gte_write_control(7, c);
+    const uint32 geometry_first = packet_cursor;
     scene_sky_mode_four_draw_rings(context, ticks, camera_distance, &packet_cursor);
     scene_sky_mode_four_draw_slices(context, camera_position, camera_distance, &packet_cursor);
+    hd_mission_capture_sky_mode_four(geometry_first, packet_cursor);
     published->cursor = packet_cursor;
     flags = effect_light.flags;
     value = packet_cursor;
@@ -2170,6 +2270,7 @@ uint32 scene_geometry_draw_sky_mode_four(uint32 ordering, uint32 packet)
     }
     effect_light.flags = (uint32)(0);
     ui_compact_ordering_links(ordering - 0x3FF8, 4095, mission_ot_span(ordering - 0x3FF8, 4095 * sizeof(uint32)));
+    hd_mission_set_sky_packets(cursor, end);
     return end;
 }
 
@@ -2222,6 +2323,7 @@ static void scene_sky_mode_four_draw_slices(MODE_FOUR_SCRATCH_PUBLICATION *conte
     value = camera_position[1];
     value = ((uint32)((sint32)(0 - value) >> 11) & 0x7FF) - 5324;
     origin[1] = value;
+    hd_mission_begin_sky_slices(origin, camera_distance);
     value = xport_gte_read_data(11);
     tilt = value;
     a = saved_rotation[0];
@@ -2246,11 +2348,11 @@ static void scene_sky_mode_four_draw_slices(MODE_FOUR_SCRATCH_PUBLICATION *conte
         value = tilt;
         value = 0 - (uint32)((sint32)value >> 10);
         first_slice = value + 4;
-        last_slice = value + 13;
+        last_slice = first_slice + HD_SKY_SLICE_WINDOW;
         if ((sint32)first_slice < 0)
             first_slice = 0;
-        if ((sint32)last_slice >= 17)
-            last_slice = 16;
+        if ((sint32)last_slice > HD_SKY_SLICE_STEPS)
+            last_slice = HD_SKY_SLICE_STEPS;
         slice = first_slice + 1;
         old_buffer = slices[slice & 1];
         scene_sky_mode_four_project_slice(origin, old_buffer, first_slice);
@@ -2326,7 +2428,7 @@ static void scene_sky_mode_four_draw_slices(MODE_FOUR_SCRATCH_PUBLICATION *conte
         }
         group += 1;
         origin[1] += 2048;
-    } while (group < 4);
+    } while (group < HD_SKY_SLICE_GROUPS);
     context->tilt = tilt;
     *packet_cursor = packet;
     return;

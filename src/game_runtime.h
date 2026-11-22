@@ -7,8 +7,12 @@
 #include "mission_result.h"
 #include "scene_collision.h"
 
-enum { GAME_MISSION_COUNT = 60, GAME_AIRCRAFT_COUNT = 37, GAME_DEMO_COUNT = 37 };
-
+enum
+{
+    GAME_MISSION_COUNT = 60,
+    GAME_AIRCRAFT_COUNT = 37,
+    GAME_DEMO_COUNT = 37
+};
 
 typedef struct
 {
@@ -63,6 +67,7 @@ extern MISSION_SAVE_MENU mission_save_menu;
 typedef union
 {
     uint32 words[2287];
+
     struct
     {
         SPRT levels[432];
@@ -74,12 +79,7 @@ typedef union
     } gpu;
 } SOUND_TEST_PACKET_STORAGE;
 
-typedef char sound_test_packet_storage_layout[
-    sizeof(SPRT) == 20 && sizeof(DR_MODE) == 12 &&
-    sizeof(SOUND_TEST_PACKET_STORAGE) == 9148 &&
-    offsetof(SOUND_TEST_PACKET_STORAGE, gpu.level_modes) == 8640 &&
-    offsetof(SOUND_TEST_PACKET_STORAGE, gpu.orbit) == 8688 &&
-    offsetof(SOUND_TEST_PACKET_STORAGE, gpu.orbit_modes) == 9088 ? 1 : -1];
+typedef char sound_test_packet_storage_layout[sizeof(SPRT) == 20 && sizeof(DR_MODE) == 12 && sizeof(SOUND_TEST_PACKET_STORAGE) == 9148 && offsetof(SOUND_TEST_PACKET_STORAGE, gpu.level_modes) == 8640 && offsetof(SOUND_TEST_PACKET_STORAGE, gpu.orbit) == 8688 && offsetof(SOUND_TEST_PACKET_STORAGE, gpu.orbit_modes) == 9088 ? 1 : -1];
 
 typedef struct
 {
@@ -103,7 +103,11 @@ typedef struct
 
 extern MISSION_MAP_CAMERA mission_briefing_camera;
 
-enum { MISSION_BRIEFING_OBJECT_COUNT = 32, MISSION_BRIEFING_PANEL_COUNT = 8 };
+enum
+{
+    MISSION_BRIEFING_OBJECT_COUNT = 32,
+    MISSION_BRIEFING_PANEL_COUNT = 8
+};
 
 typedef struct
 {
@@ -183,9 +187,17 @@ typedef struct
 
 extern MISSION_DETAIL_LIST mission_detail_list;
 
-enum { GAME_CARD_ICON_BLOCK_BYTES = 640, GAME_CARD_DIRECTORY_BYTES = 128 };
+enum
+{
+    GAME_CARD_ICON_BLOCK_BYTES = 640,
+    GAME_CARD_DIRECTORY_BYTES = 128
+};
 
-enum { GAME_CARD_MISSION_RECORD_BYTES = 384, GAME_CARD_ACCOUNT_RECORD_BYTES = 1152 };
+enum
+{
+    GAME_CARD_MISSION_RECORD_BYTES = 384,
+    GAME_CARD_ACCOUNT_RECORD_BYTES = 1152
+};
 
 typedef struct
 {
@@ -271,7 +283,10 @@ typedef struct
     uint8 count, uses_axes;
 } AIRCRAFT_THRUST_METADATA;
 
-enum { MISSION_TERRAIN_CAPTURE_CAPACITY = 16 };
+enum
+{
+    MISSION_TERRAIN_CAPTURE_CAPACITY = 16
+};
 
 typedef struct
 {
@@ -293,6 +308,7 @@ typedef struct
         sint16 height;
         uint8 count, slope;
     } layer[2];
+
     uint32 drift_color, layer_color, horizon_color;
     sint16 horizon_height, detail_density;
     uint8 wide_horizon, noise_attenuation, detail_repeat, detail_count;
@@ -331,7 +347,12 @@ const uint8 *scene_normal_data(SCENE_NORMAL_REFERENCE source, uint32 bytes);
 struct SCENE_MESH_MODEL_HEADER;
 struct SCENE_SPRITE_MODEL_HEADER;
 
-enum { GAME_SCENE_MODEL_HEADER_CAPACITY = 128, GAME_SPRITE_MODEL_HEADER_CAPACITY = 256 + 4, GAME_TERRAIN_MODEL_HEADER_CAPACITY = 512 };
+enum
+{
+    GAME_SCENE_MODEL_HEADER_CAPACITY = 128,
+    GAME_SPRITE_MODEL_HEADER_CAPACITY = 256 + 4,
+    GAME_TERRAIN_MODEL_HEADER_CAPACITY = 512
+};
 
 typedef struct
 {
@@ -351,7 +372,10 @@ typedef struct
     GAME_SCENE_ENVIRONMENT environment;
 } GAME_SCENE_ASSETS;
 
-enum { AIRCRAFT_COMPOSITE_MODEL_COUNT = 12 };
+enum
+{
+    AIRCRAFT_COMPOSITE_MODEL_COUNT = 12
+};
 const struct SCENE_MESH_MODEL_HEADER *const *scene_aircraft_composite_headers(const GAME_SCENE_ASSETS *assets);
 
 typedef struct
@@ -375,12 +399,6 @@ typedef struct
     uint32 pending_mode;
     uint8 pending_argument;
 } GAME_RESOURCE_CONTEXT;
-
-typedef struct
-{
-    sint32 x;
-    sint32 z;
-} GAME_TERRAIN_ORIGIN;
 
 typedef struct
 {
@@ -614,8 +632,6 @@ typedef struct
     uint32 total_losses;
 } GAME_PROGRESS;
 
-
-
 typedef struct
 {
     uint32 flags;
@@ -647,10 +663,7 @@ typedef struct
     uint32 commands[1024];
 } GAME_FRAME_PACKET_PAGE;
 
-typedef char GAME_FRAME_PACKET_PAGE_LAYOUT_CHECK[
-    sizeof(GAME_FRAME_PACKET_PAGE) == 4116 &&
-    offsetof(GAME_FRAME_PACKET_PAGE, ordering) == 8 &&
-    offsetof(GAME_FRAME_PACKET_PAGE, commands) == 20 ? 1 : -1];
+typedef char GAME_FRAME_PACKET_PAGE_LAYOUT_CHECK[sizeof(GAME_FRAME_PACKET_PAGE) == 4116 && offsetof(GAME_FRAME_PACKET_PAGE, ordering) == 8 && offsetof(GAME_FRAME_PACKET_PAGE, commands) == 20 ? 1 : -1];
 
 typedef struct
 {
@@ -694,7 +707,10 @@ typedef struct
 
 typedef struct MISSION_STATUS_PACKET_PAGE MISSION_STATUS_PACKET_PAGE;
 
-enum { MISSION_STATUS_GLYPH_CAPACITY = 32 };
+enum
+{
+    MISSION_STATUS_GLYPH_CAPACITY = 32
+};
 
 typedef struct
 {
@@ -744,6 +760,7 @@ typedef struct
     RESOURCE_ASSET_SLOT resource_slot;
     GAME_RESOURCE_CONTEXT resource_context;
     uint32 menu_confirmation_gate;
+
     struct
     {
         uint32 ground_offset;
@@ -760,8 +777,8 @@ typedef struct
         uint8 has_fourth_initial_timer;
         uint8 has_phase_messages;
     } world_settings;
+
     GAME_ACTOR_RESOURCE_SOURCES actor_resources;
-    GAME_TERRAIN_ORIGIN terrain_origin;
     uint16 mission_depth_buckets[17];
     GAME_MISSION_BOUNDS mission_bounds;
     GAME_MISSION_MENU mission_menu;
@@ -815,6 +832,7 @@ void *game_frame_packet_span(uint32 address, size_t bytes);
 uint32 game_frame_packet_cursor(void);
 void game_frame_set_packet_cursor(uint32 encoded);
 void game_begin_frame_packets(void);
+void game_frame_use_mission_renderer(void);
 void game_submit_frame(void);
 
 uint32 title_card_stop_polling(void);

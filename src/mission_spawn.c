@@ -1,6 +1,7 @@
 #include <stddef.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 enum
 {
@@ -41,6 +42,7 @@ void mission_player_set_pose(const ACTOR_POSE *native_record, const MISSION_ACTO
     MATRIX matrix = {0};
     uint32 flags, a, b, c, d;
     FUNCTION_MARKER(0x80072780, "ACE3.BIN");
+    hd_mission_forget(0);
     pose_owner_object = mission_actor(0);
     actor_motion_object = mission_actor_motion(0);
     actor_traits_object = mission_actor_traits(0);

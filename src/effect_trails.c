@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 typedef struct
 {
@@ -78,6 +79,7 @@ typedef char effect_trail_packet_layout_check[sizeof(LINE_G2) == 20 && offsetof(
 void effect_trails_reset_storage(void)
 {
     memset(&effect_trails, 0, sizeof(effect_trails));
+    hd_mission_clear_trails();
 }
 
 void effect_trails_initialize(void)
@@ -93,6 +95,7 @@ void effect_trails_reset(void)
     FUNCTION_MARKER(0x8007DA1C, "ACE3.BIN");
     effect_trails.quad_mask = 0;
     effect_trails.ribbon_mask = 0;
+    hd_mission_clear_trails();
     for (index = 0; index < 32; ++index)
         effect_trails.object_slot[index] = 255;
     for (index = 0; index < 32; ++index)
@@ -287,6 +290,7 @@ static uint32 effect_ribbon_trail_append(uint32 slot, const EFFECT_TRAIL_POINT_P
             ++slot;
         mask |= 1u << (slot & 31);
         queue = &effect_trails.ribbon[slot];
+        hd_mission_forget_trail(HD_TRAIL_RIBBON, slot);
         queue->read_index = 0;
         queue->write_index = 0;
         effect_trails.ribbon_mask = mask;
@@ -406,6 +410,7 @@ static uint32 effect_quad_trail_append(uint32 slot, const EFFECT_TRAIL_POINT_PUB
             ++slot;
         mask |= 1u << (slot & 31);
         queue = &effect_trails.quad[slot];
+        hd_mission_forget_trail(HD_TRAIL_QUAD, slot);
         queue->read_index = 0;
         queue->write_index = 0;
         effect_trails.quad_mask = mask;
@@ -436,6 +441,7 @@ static uint32 effect_quad_trails_draw(uint32 ot, uint32 packet)
     EFFECT_QUAD_TRAIL *records;
     uint32(*source)[3];
     uint32(*source_cache[32])[3];
+    uint32 sequence[32];
     EFFECT_QUAD_TRAIL_PUBLICATION *projected = (EFFECT_QUAD_TRAIL_PUBLICATION *)getScratchAddr(0);
     uint32(*neighbor_source)[3];
     uint32 mask, limit_x, limit_y, cx, cy, cz, h, close_limit, scale_limit, group, a, b, c, x, y, z, ax, ay, az, distance, scale, index, slot, count, close_bits, visible, clipped, last_bit, bit, value, color, rate, depth, xy, px, py, magnitude, expanded_close, expanded_visible, shift, neighbor, other, numerator, divisor, ratio, j, offset, sx, sy, sz, nx, ny, nz, old_xy, old_edges[3], old_depth, old_color, new_xy, new_edges[3], new_depth, new_color, pair, q;
@@ -499,12 +505,14 @@ static uint32 effect_quad_trails_draw(uint32 ot, uint32 packet)
                 xport_gte_execute(0x180001);
                 projected[count].scale = (uint16)scale;
                 source_cache[count] = source;
+                sequence[count] = index;
                 bit = 1u << (count & 31);
                 if ((sint32)distance < (sint32)close_limit)
                     close_bits |= bit;
                 value = records->write_index;
                 if (index == value - 1)
                     last_bit = bit;
+                hd_mission_capture_trail_section(HD_TRAIL_QUAD, group, index, (const uint32(*)[3])source, index == value - 1);
                 a = records->age[slot];
                 b = records->life[slot];
                 rate = b << 5;
@@ -698,6 +706,7 @@ static uint32 effect_quad_trails_draw(uint32 ot, uint32 packet)
                 uint32 *ot_tag = mission_ot_span(ordering, sizeof(*ot_tag));
                 if (((~expanded_close) & pair) != 0)
                 {
+                    hd_mission_capture_trail_face(HD_TRAIL_QUAD, group, sequence + index - 1, packet, 0, 0, 1);
                     LINE_G2 *line = mission_packet_span(packet, sizeof(*line));
                     line->p[0].rgbc.rgbc = (uint32)(old_color | 0x52000000);
                     line->p[0].xy.xy = (uint32)(old_xy);
@@ -713,6 +722,7 @@ static uint32 effect_quad_trails_draw(uint32 ot, uint32 packet)
                     color = old_color | 0x3A000000;
                     for (q = 0; q < 3; ++q)
                     {
+                        hd_mission_capture_trail_face(HD_TRAIL_QUAD, group, sequence + index - 1, packet, 0, (sint16)(q + 1), 0);
                         POLY_G4 *quad = mission_packet_span(packet, sizeof(*quad));
                         quad->p[0].rgbc.rgbc = (uint32)(color);
                         quad->p[0].xy.xy = (uint32)(old_xy);
@@ -745,6 +755,7 @@ static uint32 effect_ribbon_trails_draw(uint32 ot, uint32 packet)
     EFFECT_RIBBON_TRAIL *records;
     uint32(*source)[3];
     uint32(*source_cache[32])[3];
+    uint32 sequence[32];
     EFFECT_RIBBON_TRAIL_PUBLICATION *projected = (EFFECT_RIBBON_TRAIL_PUBLICATION *)getScratchAddr(0);
     uint32 mask, cx, cy, cz, limit_x, limit_y, h, near_limit, range, group, index, slot, count, a, b, c, d, e, f, x, y, z, ax, ay, az, distance, scale, close_bits, visible, bit, brightness, depth, xy, px, py, value, expanded_close, expanded_visible, shift, j, old_x, old_y, old_x2, old_y2, old_depth, old_color, new_x, new_y, new_x2, new_y2, new_depth, new_color, pair, base, tag, color, side, step, source_x, source_y, dest_x, dest_y, offset;
     FUNCTION_MARKER(0x8007CFA4, "ACE3.BIN");
@@ -801,6 +812,8 @@ static uint32 effect_ribbon_trails_draw(uint32 ot, uint32 packet)
                 xport_gte_execute(0x180001);
                 projected[count].scale = scale;
                 source_cache[count] = source;
+                sequence[count] = index;
+                hd_mission_capture_trail_section(HD_TRAIL_RIBBON, group, index, (const uint32(*)[3])source, 0);
                 bit = 1u << (count & 31);
                 brightness = records->life[slot];
                 if ((sint32)near_limit < (sint32)distance)
@@ -890,6 +903,8 @@ static uint32 effect_ribbon_trails_draw(uint32 ot, uint32 packet)
                 if (((~expanded_close) & pair) != 0)
                 {
                     LINE_G2 *lines = mission_packet_span(base, 2 * sizeof(*lines));
+                    hd_mission_capture_trail_face(HD_TRAIL_RIBBON, group, sequence + index - 1, base, 0, 0, 1);
+                    hd_mission_capture_trail_face(HD_TRAIL_RIBBON, group, sequence + index - 1, base + sizeof(*lines), 4096, 4096, 1);
                     lines[0].p[0].xy.x = (sint16)(uint16)(old_x);
                     lines[0].p[0].xy.y = (sint16)(uint16)(old_y);
                     lines[0].p[1].xy.x = (sint16)(uint16)(new_x);
@@ -914,6 +929,9 @@ static uint32 effect_ribbon_trails_draw(uint32 ot, uint32 packet)
                 else
                 {
                     POLY_G4 *quads = mission_packet_span(base, 4 * sizeof(*quads));
+                    static const sint16 sides[4][2] = {{-192, 0}, {0, 192}, {3904, 4096}, {4096, 4288}};
+                    for (uint32 strip = 0; strip < 4; ++strip)
+                        hd_mission_capture_trail_face(HD_TRAIL_RIBBON, group, sequence + index - 1, base + strip * sizeof(*quads), sides[strip][0], sides[strip][1], 0);
                     packet += 144;
                     for (side = 0; side < 2; ++side)
                     {
@@ -1016,5 +1034,7 @@ uint32 effect_trails_draw(uint32 ot, uint32 packet)
     uint32 next;
     FUNCTION_MARKER(0x8007DB00, "ACE3.BIN");
     next = effect_quad_trails_draw(ot, packet);
-    return effect_ribbon_trails_draw(ot, next);
+    next = effect_ribbon_trails_draw(ot, next);
+    hd_mission_set_trail_packets(packet, next, game_runtime.mission_view.center);
+    return next;
 }

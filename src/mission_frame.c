@@ -1,4 +1,5 @@
 #include "game_functions.h"
+#include "hd.h"
 #include <string.h>
 
 static void mission_tick_flight(void);
@@ -216,6 +217,13 @@ static void mission_render_frame(void (*callback)(void))
     game_runtime.mission_view.shift[1] = (uint16)(0);
     callback();
     camera_update();
+    game_frame_use_mission_renderer();
+    HD_WORLD_POSE replay_camera;
+    uint32 shot_serial;
+    if (camera_shot_render_view(replay_camera.position, &replay_camera.rotation, &shot_serial))
+        hd_mission_capture_world_view(replay_camera, &game_runtime.camera_proj, game_runtime.camera_control.mode, game_runtime.camera_control.view_actor, shot_serial);
+    else
+        hd_mission_capture_view(&game_runtime.camera_view.pose, &game_runtime.camera_proj, game_runtime.camera_control.mode, game_runtime.camera_control.view_actor, game_runtime.camera_control.shot_phase);
     matrix_build_transpose(game_runtime.camera_view.pose.angles, &game_runtime.mission_matrices.camera, &game_runtime.mission_matrices.view);
     selected = game_runtime.display_buffer;
     environment = game_runtime.surfaces.bank[selected].draw;
@@ -238,6 +246,7 @@ static void mission_render_frame(void (*callback)(void))
     value = (sint16)game_runtime.mission_view.shift[0];
     width = (sint16)width;
     game_runtime.mission_view.center.x = (sint16)(uint16)(center_x);
+    const uint32 shake_bars = packet;
     if (value != 0)
     {
         TILE *bar = mission_packet_span(packet, sizeof(*bar));
@@ -285,6 +294,7 @@ static void mission_render_frame(void (*callback)(void))
         head_entries[0] = (tag & 0xFF000000) | (packet & 0xFFFFFF);
         packet += 16;
     }
+    hd_mission_capture_shake(shake_bars, packet, (sint16)game_runtime.mission_view.offset[0], (sint16)game_runtime.mission_view.offset[1]);
     value = (y << 11) | x | 0xE5000000;
     game_runtime.mission_control.packet_cur = (uint32)(packet);
     DR_MODE *offsets = mission_packet_span(packet, 2 * sizeof(*offsets));
@@ -295,6 +305,7 @@ static void mission_render_frame(void (*callback)(void))
     head = game_runtime.mission_control.ot;
     head_entries = mission_ot_span(head, 4096 * sizeof(*head_entries));
     head_entries[0] = packet & 0xFFFFFF;
+    hd_mission_set_hud_section(head_entries);
     x = (sint16)game_runtime.mission_view.origin.x;
     y = (sint16)game_runtime.mission_view.origin.y;
     other = packet + 12;
@@ -882,6 +893,7 @@ uint32 mission_initialize_scene(void)
     SVECTOR angles;
     MATRIX matrix = {0};
     FUNCTION_MARKER(0x80032754, "ACE3.BIN");
+    hd_mission_reset();
     if ((sint16)game_runtime.playback.resume_count == 0)
         mission_asset_load_poll();
     flags = game_runtime.display.flags;

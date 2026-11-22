@@ -1,4 +1,8 @@
 #include "game_functions.h"
+#include <math.h>
+#if defined(_MSC_VER) && defined(_M_IX86)
+#include <emmintrin.h>
+#endif
 
 static const uint16 camera_shake_initial[8][2] = {
     {0, 2}, {5, 6}, {6, 6}, {0, 2}, {5, 3}, {0, 2}, {6, 4}, {3, 1},
@@ -30,6 +34,184 @@ static const GAME_CAMERA_SHOT_DESC camera_shot_mission[3] = {
 static const GAME_CAMERA_SHOT_DESC camera_shot_mission_target = {camera_shot_target_pan, 390, 1};
 
 static const uint8 camera_shot_order[32] = {5, 2, 4, 1, 0, 2, 3, 0, 3, 5, 1, 2, 4, 3, 0, 4, 4, 1, 0, 3, 4, 2, 1, 5, 0, 3, 5, 2, 1, 4, 3, 2};
+
+static struct
+{
+    uint32 eye[3], fixed_eye[3], aim[3], serial, subject;
+    VECTORF angles, smoothed;
+    sint32 valid, face_subject, smooth;
+} camera_render_shot;
+
+static VECTORF camera_render_angles(const uint16 angles[3])
+{
+    const float radians = RAD12 / 4.0f;
+    return (VECTORF){(sint16)angles[0] * radians, (sint16)angles[1] * radians, (sint16)angles[2] * radians};
+}
+
+static VECTORF camera_render_direction(const uint32 from[3], const uint32 to[3])
+{
+    const float x = (float)(sint32)(to[0] - from[0]);
+    const float y = (float)(sint32)(to[1] - from[1]);
+    const float z = (float)(sint32)(to[2] - from[2]);
+    const float horizontal = sqrtf(x * x + z * z);
+    return (VECTORF){y != 0.0f ? atan2f(-y, horizontal) : 0.0f, horizontal > 0.0f ? atan2f(x, z) : 0.0f, 0.0f};
+}
+
+static uint32 camera_render_eye_word(uint32 origin, float value, uint32 fixed)
+{
+    if (value < -2147483648.0f || value >= 2147483648.0f)
+        return fixed;
+#if defined(_MSC_VER) && defined(_M_IX86)
+    return origin + (uint32)_mm_cvttss_si32(_mm_set_ss(value));
+#else
+    return origin + (uint32)(sint32)value;
+#endif
+}
+
+static float camera_render_angle_step(float from, float to, float weight)
+{
+    const float turn = RAD12 * 4096.0f;
+    float delta = to - from;
+    if (delta > turn * 0.5f)
+        delta -= turn;
+    if (delta < -turn * 0.5f)
+        delta += turn;
+    float angle = from + delta * weight;
+    if (angle > turn * 0.5f)
+        angle -= turn;
+    if (angle < -turn * 0.5f)
+        angle += turn;
+    return angle;
+}
+
+static void camera_render_sample(const GAME_CAMERA_SHOT_CONTEXT *context, const GAME_CAMERA_SHOT_DESC *shot,
+                                 const GAME_CAMERA_SHOT_CONTROL *control, uint32 duration, uint32 tick,
+                                 sint32 start, sint32 cut, uint32 subject)
+{
+    const GAME_CAMERA_SHOT_CALLBACK callback = shot->callback;
+    const NATIVE_POSE *first = context->first;
+    const float radians = RAD12 / 4.0f;
+    const VECTORF aircraft = camera_render_angles(first->angles);
+    const VECTORF offset = {(sint16)context->offset[0], (sint16)context->offset[1], (sint16)context->offset[2]};
+    VECTORF local = {0};
+    VECTORF angles = {0};
+    MATRIXF basis;
+    if (cut || !camera_render_shot.valid)
+        camera_render_shot.smoothed = camera_render_angles(game_runtime.camera_shots.previous.pose.angles);
+    if (cut || !camera_render_shot.valid || subject != camera_render_shot.subject)
+        ++camera_render_shot.serial;
+    camera_render_shot.subject = subject;
+    camera_render_shot.valid = 1;
+    camera_render_shot.smooth = shot->smooth == 1;
+    camera_render_shot.face_subject = callback == camera_shot_track || callback == camera_shot_dolly || callback == camera_shot_trail;
+    for (uint32 axis = 0; axis < 3; ++axis)
+    {
+        camera_render_shot.aim[axis] = first->position[axis];
+        camera_render_shot.fixed_eye[axis] = control->output.pose.position[axis];
+    }
+
+    if (callback == camera_shot_hold || callback == camera_shot_track)
+    {
+        if (!start)
+            return;
+        const sint32 track = callback == camera_shot_track;
+        const float delay = (float)(duration ? duration - control->limit : control->limit - (track ? 90u : 50u));
+        const float spread = track ? 32.0f : 64.0f;
+        local = (VECTORF){(sint32)context->velocity[0] * delay + offset.vx * spread,
+                          (sint32)context->velocity[1] * delay + offset.vy * spread,
+                          (sint32)context->velocity[2] * delay + offset.vz * spread};
+        angles = aircraft;
+    }
+    else if (callback == camera_shot_dolly || callback == camera_shot_trail)
+    {
+        const float half = (float)(control->limit / 2u);
+        const float rate = callback == camera_shot_dolly ? (1.0f - (float)tick / half) * 480.0f : (control->flags & 1 ? 128.0f : -128.0f);
+        local.vz = (float)control->distance * (rate / 32.0f);
+        RotMatrixYXZf(&aircraft, &basis);
+        ApplyMatrixf(&basis, &local, &local);
+        local.vx -= offset.vx * 64.0f;
+        local.vy -= offset.vy * 64.0f;
+        local.vz -= offset.vz * 64.0f;
+    }
+    else if (callback == camera_shot_orbit)
+    {
+        const float orbit = ((float)tick / (float)(control->limit / 2u) - 1.0f) * (4096.0f * radians);
+        const uint32 flags = control->flags;
+        if (flags & 0x80)
+            angles.vx = flags & 0x40 ? orbit : -orbit;
+        if (flags & 0x20)
+            angles.vy = flags & 0x10 ? orbit : -orbit;
+        const float scale = (1.0f - cosf(orbit)) * (float)((flags & 3u) + 1u) + 0.25f;
+        local.vz = offset.vz * scale * 256.0f;
+        RotMatrixYXZf(&angles, &basis);
+        ApplyMatrixf(&basis, &local, &local);
+    }
+    else if (callback == camera_shot_overhead)
+    {
+        const float time = fminf((float)tick / (float)control->limit * 4.0f, 1.0f);
+        const float height = fminf(fmaxf(((sint16)game_runtime.camera_proj.near_plane - 1000.0f) * 0.5f + (sint32)first->position[1] / 4096.0f, 0.0f), 32767.0f);
+        angles.vx = -4096.0f * radians;
+        local.vy = -(height * (0.5f - 0.5f * cosf(time * 8192.0f * radians)) + 200.0f) * 4096.0f;
+    }
+    else
+    {
+        angles = camera_render_direction(first->position, context->second->position);
+        local = (VECTORF){offset.vx * 64.0f, offset.vy * 64.0f - 81920.0f, offset.vz * 64.0f - 327680.0f};
+        if (callback == camera_shot_target)
+        {
+            local.vx += sinf(aircraft.vz) * 163840.0f;
+            local.vy += sinf(aircraft.vx) * 122880.0f;
+        }
+        else if (control->flags & 2)
+        {
+            const float time = (float)tick / (float)control->limit;
+            local.vx += (control->flags & 1 ? 1.0f : -1.0f) * 245760.0f * (1.0f + cosf(time * 8192.0f * radians));
+        }
+        RotMatrixYXZf(&angles, &basis);
+        ApplyMatrixf(&basis, &local, &local);
+    }
+    if (camera_render_shot.smooth && (control->flags & 8))
+        angles.vz = control->flags & 4 ? aircraft.vz : -aircraft.vz;
+    camera_render_shot.angles = angles;
+    camera_render_shot.eye[0] = camera_render_eye_word(first->position[0], local.vx, camera_render_shot.fixed_eye[0]);
+    camera_render_shot.eye[1] = camera_render_eye_word(first->position[1], local.vy, camera_render_shot.fixed_eye[1]);
+    camera_render_shot.eye[2] = camera_render_eye_word(first->position[2], local.vz, camera_render_shot.fixed_eye[2]);
+}
+
+sint32 camera_shot_render_view(uint32 eye[3], QUATF *rotation, uint32 *serial)
+{
+    if (!camera_render_shot.valid || game_runtime.camera_control.mode != 512)
+        return 0;
+    for (uint32 axis = 0; axis < 3; ++axis)
+    {
+        const uint32 constrained = game_runtime.camera_view.pose.position[axis];
+        eye[axis] = constrained == camera_render_shot.fixed_eye[axis] ? camera_render_shot.eye[axis] : constrained;
+    }
+    VECTORF angles = camera_render_shot.angles;
+    if (camera_render_shot.face_subject)
+    {
+        VECTORF direction = camera_render_direction(eye, camera_render_shot.aim);
+        angles.vx = direction.vx;
+        angles.vy = direction.vy;
+    }
+    if (camera_render_shot.smooth)
+    {
+        VECTORF *previous = &camera_render_shot.smoothed;
+        previous->vx += (angles.vx - previous->vx) * (1.0f / 16.0f);
+        previous->vy = camera_render_angle_step(previous->vy, angles.vy, 1.0f / 8.0f);
+        previous->vz = camera_render_angle_step(previous->vz, angles.vz, 1.0f / 16.0f);
+        angles = *previous;
+    }
+    camera_render_shot.smoothed = angles;
+    MATRIXF base, steer;
+    QUATF base_rotation, steer_rotation;
+    VECTORF input = camera_render_angles(game_runtime.camera_follow.steer);
+    MatrixQuatf(RotMatrixYXZf(&angles, &base), &base_rotation);
+    MatrixQuatf(RotMatrixYXZf(&input, &steer), &steer_rotation);
+    MulQuatf(&base_rotation, &steer_rotation, rotation);
+    *serial = camera_render_shot.serial;
+    return 1;
+}
 
 void camera_clamp_position(const uint32 *first, const uint32 *second, uint32 *output)
 {
@@ -1017,6 +1199,7 @@ void camera_shots_update(void)
         context.second = &game_runtime.camera_shots.subjects[0].pose;
     }
     mode = game_runtime.camera_control.shot_phase;
+    const sint32 new_shot = mode == 0;
     if (mode == 0)
     {
         camera_mark_dirty();
@@ -1078,7 +1261,11 @@ void camera_shots_update(void)
         duration = maximum;
         if ((sint32)value < (sint32)duration)
             duration = value;
-        result = descriptor->callback(&context, &game_runtime.camera_shots.control, duration);
+        GAME_CAMERA_SHOT_CONTROL *control = &game_runtime.camera_shots.control;
+        const sint32 start = control->phase == 0;
+        const uint32 tick = start ? 0 : control->ticks;
+        result = descriptor->callback(&context, control, duration);
+        camera_render_sample(&context, descriptor, control, duration, tick, start, new_shot || start, swapped);
         descriptor = game_runtime.camera_shot_desc;
         value = (sint16)descriptor->smooth;
         if (value == 1)
@@ -1162,6 +1349,8 @@ void camera_update(void)
         game_input.pressed = (uint32)(c & 0xFFF0FFFF);
     }
     mode = game_runtime.camera_control.mode;
+    if (mode != 512)
+        camera_render_shot.valid = 0;
     switch (mode)
     {
         case 1:

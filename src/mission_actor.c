@@ -3,6 +3,7 @@
 #include <string.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 #pragma pack(push, 1)
 
@@ -415,6 +416,7 @@ uint32 mission_actor_pause_restore(uint32 restore)
         {
             actor_object = mission_actor(index);
             actor_traits_object = &actor_object->traits;
+            hd_mission_forget(index);
             mission_actor_snapshot_apply(&pause->actors[index], actor_object);
         }
     }
@@ -1308,6 +1310,7 @@ void mission_primary_prepare_scenario_actors(void)
         ai_owner_state = mission_primary_ai((0) + (member));
         mission_primary_show_actor(member);
         mission_primary_activate_actor(member);
+        hd_mission_forget(member);
         ai_owner_state->behavior_kind = (uint8)(8);
         ai_owner_state->script_phase = (uint8)(0);
         ai_owner_state->behavior_ticks = (uint32)(0);

@@ -1,4 +1,5 @@
 #include "game_functions.h"
+#include "hd.h"
 #include "psx_gte.h"
 #include <stdlib.h>
 #include <string.h>
@@ -281,7 +282,19 @@ uint32 mission_effect_draw(uint32 packet)
     if (first)
         packet = mission_effect_draw_ring(scratch, packet);
     if (second)
+    {
+        const uint32 start = packet;
+        if (!first)
+        {
+            hd_ui_begin_tunnel(mission_effect_ot_span(mission_effect.cur_ot, sizeof(uint32)), mission_effect.frame_counter,
+                               mission_effect.ring_phase, (sint16)mission_effect.ring_remainder, 0, 0,
+                               mission_effect.ring_pos, mission_effect.ring_angle, mission_effect.pal);
+            hd_ui_end_tunnel(NULL, 0);
+        }
         packet = mission_effect_draw_sprs(scratch, packet);
+        if (packet != start)
+            hd_ui_end_tunnel_sprites(mission_packet_span(start, packet - start), packet - start);
+    }
     if (!first && !second)
     {
         value = mission_effect.layers[MISSION_EFFECT_TRAIL].mode;
@@ -578,6 +591,7 @@ static uint32 mission_effect_draw_sprs(MISSION_EFFECT_SCRATCH_PUBLICATION *scrat
         RotMatrix(&mission_effect.view_angles, sprite_pose);
         TransMatrix(sprite_pose, &mission_effect.spr[index].pos);
         number = mission_effect.spr[index].phase;
+        hd_ui_capture_tunnel_sprite(index, number, &mission_effect.spr[index].pos);
         RotMatrix(&mission_effect.ring_angle[number], ring_pose);
         TransMatrix(ring_pose, &mission_effect.ring_pos[number]);
         mission_effect_compose_matrix(ring_pose, sprite_pose, combined);
@@ -861,8 +875,13 @@ static uint32 mission_effect_draw_ring(MISSION_EFFECT_SCRATCH_PUBLICATION *scrat
 
     FUNCTION_MARKER(0x8010084C, "ACE3.BIN");
     mission_effect_update_ring(scratch);
+    uint32 first = packet;
+    hd_ui_begin_tunnel(mission_effect_ot_span(mission_effect.cur_ot, sizeof(uint32)), mission_effect.frame_counter,
+                       mission_effect.ring_phase, (sint16)mission_effect.ring_remainder, mission_effect.layers[MISSION_EFFECT_RING].mode,
+                       mission_effect.layers[MISSION_EFFECT_RING].elapsed, mission_effect.ring_pos, mission_effect.ring_angle, mission_effect.pal);
     packet = mission_effect_draw_ring_sparse(scratch, packet);
     packet = mission_effect_draw_ring_dense(scratch, packet);
+    hd_ui_end_tunnel(packet != first ? mission_packet_span(first, packet - first) : NULL, packet - first);
     value = mission_effect.layers[MISSION_EFFECT_RING].mode;
     if (value == 1)
     {

@@ -13,8 +13,11 @@ typedef struct
 
 void effect_quad_build(POINT_T *vertices, const EFFECT_QUAD *state);
 
-
-enum { EFFECT_SPAWN_CAPACITY = 8, EFFECT_DELAYED_CAPACITY = 32 };
+enum
+{
+    EFFECT_SPAWN_CAPACITY = 8,
+    EFFECT_DELAYED_CAPACITY = 32
+};
 
 typedef struct
 {
@@ -35,7 +38,10 @@ typedef struct
 
 typedef void (*EFFECT_TIMED_CALLBACK)(uint32 ticks, uint16 *counter, const uint16 *duration, const uint32 *position);
 
-enum { EFFECT_TIMED_CAPACITY = 32 };
+enum
+{
+    EFFECT_TIMED_CAPACITY = 32
+};
 
 typedef struct
 {
@@ -54,7 +60,10 @@ typedef struct
     uint32 end[3];
 } EFFECT_BURST;
 
-enum { EFFECT_SEGMENT_CAPACITY = 16 };
+enum
+{
+    EFFECT_SEGMENT_CAPACITY = 16
+};
 
 typedef struct
 {
@@ -73,7 +82,10 @@ typedef struct
     uint32 center_xy;
 } EFFECT_AIRCRAFT;
 
-enum { EFFECT_RENDER_CAPACITY = 32 };
+enum
+{
+    EFFECT_RENDER_CAPACITY = 32
+};
 
 typedef struct
 {
@@ -96,16 +108,25 @@ typedef struct
     uint16 radius;
 } EFFECT_DRIFT;
 
-enum { EFFECT_DRIFT_SEED_RESET = 0xC0 };
+enum
+{
+    EFFECT_DRIFT_SEED_RESET = 0xC0,
+    EFFECT_DRIFT_PRIMARY_GROUPS = 3,
+    EFFECT_DRIFT_PRIMARY_SLOTS = EFFECT_DRIFT_PRIMARY_GROUPS * 32,
+    EFFECT_DRIFT_SECONDARY_GROUPS = 10,
+    EFFECT_DRIFT_SECONDARY_SLOTS = EFFECT_DRIFT_SECONDARY_GROUPS * 32,
+    EFFECT_DRIFT_DOTS_PER_BATCH = 6,
+    EFFECT_DRIFT_SHAPE_DOTS = EFFECT_DRIFT_DOTS_PER_BATCH * 15
+};
 
 typedef struct
 {
     uint32 seed_phase;
-    uint32 primary_mask[3];
-    uint32 primary_pending[3];
-    EFFECT_DRIFT primary[96];
-    uint32 secondary_mask[10];
-    EFFECT_DRIFT secondary[320];
+    uint32 primary_mask[EFFECT_DRIFT_PRIMARY_GROUPS];
+    uint32 primary_pending[EFFECT_DRIFT_PRIMARY_GROUPS];
+    EFFECT_DRIFT primary[EFFECT_DRIFT_PRIMARY_SLOTS];
+    uint32 secondary_mask[EFFECT_DRIFT_SECONDARY_GROUPS];
+    EFFECT_DRIFT secondary[EFFECT_DRIFT_SECONDARY_SLOTS];
 } EFFECT_DRIFT_STATE;
 
 typedef struct
@@ -135,7 +156,19 @@ typedef struct
     EFFECT_LIGHT_VERTEX corner[4];
     uint32 inner_xy;
     uint16 inner_z;
+    VECTORF sun_direction, sun_disk[4];
 } EFFECT_LIGHT;
+
+enum { EFFECT_LIGHT_RING_COUNT = 10 };
+
+typedef struct
+{
+    uint8 type, threshold;
+    uint16 palette;
+    sint16 radius, coefficient;
+} LIGHT_RING_STYLE;
+
+extern const LIGHT_RING_STYLE light_ring_styles[EFFECT_LIGHT_RING_COUNT];
 
 extern EFFECT_LIGHT effect_light;
 
@@ -164,6 +197,7 @@ typedef struct
 } EFFECT_EVENT_STATE;
 
 extern EFFECT_EVENT_STATE effect_events;
+
 typedef struct
 {
     uint32 target_mask[2];
@@ -173,7 +207,6 @@ typedef struct
 } EFFECT_ACTOR_TRACKING;
 
 extern EFFECT_ACTOR_TRACKING effect_actor_tracking;
-
 
 uint32 effect_spawn_enqueue(uint32 kind, const uint32 *velocity, uint32 mode, const NATIVE_POSE *native_position);
 uint32 effect_spawn_player(uint32 mode);

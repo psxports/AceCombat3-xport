@@ -7,7 +7,10 @@
 
 typedef struct HUD_INSTRUMENT_GPU_BANK HUD_INSTRUMENT_GPU_BANK;
 
-enum { HUD_INSTRUMENT_GPU_BYTES = 1060 };
+enum
+{
+    HUD_INSTRUMENT_GPU_BYTES = 1060
+};
 
 typedef struct
 {
@@ -29,6 +32,8 @@ typedef struct
 } HUD_CONTEXT;
 
 void *hud_native_packet_span(uint32 address, size_t bytes);
+uint32 hud_hd_radar_mirror(const void *packet, uint32 bank);
+sint32 hud_hd_anchor(const void *packet, uint32 bank);
 
 uint32 hud_draw(void);
 uint32 hud_draw_context(const HUD_CONTEXT *context);
@@ -108,11 +113,7 @@ typedef struct
     POLY_F3 polys[4];
 } HUD_TARGET_PACKET_BANK;
 
-typedef char hud_target_packet_bank_layout_check[
-    sizeof(LINE_F3) == 24 && sizeof(LINE_F2) == 16 && sizeof(POLY_F3) == 20 &&
-    sizeof(HUD_TARGET_PACKET_BANK) == 5200 &&
-    offsetof(HUD_TARGET_PACKET_BANK, lines) == 3072 &&
-    offsetof(HUD_TARGET_PACKET_BANK, polys) == 5120 ? 1 : -1];
+typedef char hud_target_packet_bank_layout_check[sizeof(LINE_F3) == 24 && sizeof(LINE_F2) == 16 && sizeof(POLY_F3) == 20 && sizeof(HUD_TARGET_PACKET_BANK) == 5200 && offsetof(HUD_TARGET_PACKET_BANK, lines) == 3072 && offsetof(HUD_TARGET_PACKET_BANK, polys) == 5120 ? 1 : -1];
 
 typedef struct
 {
@@ -134,9 +135,11 @@ typedef struct
             TILE tiles[3];
             DR_TPAGE modes[2];
         } panel;
+
         /* the third sprite initializer overlaps the first panel tile */
         SPRT panel_init[3];
     } prefix;
+
     SPRT notice[16];
     DR_TPAGE notice_modes[8];
     POLY_FT4 portrait[2];
@@ -144,16 +147,7 @@ typedef struct
     DR_TPAGE portrait_modes[2];
 } HUD_NOTICE_PACKET_BANK;
 
-typedef char hud_notice_packet_bank_layout_check[
-    sizeof(SPRT) == 20 && sizeof(TILE) == 16 && sizeof(POLY_FT4) == 40 && sizeof(DR_TPAGE) == 8 &&
-    sizeof(HUD_NOTICE_PACKET_BANK) == 632 &&
-    offsetof(HUD_NOTICE_PACKET_BANK, prefix.panel.tiles) == 40 &&
-    offsetof(HUD_NOTICE_PACKET_BANK, prefix.panel.modes) == 88 &&
-    offsetof(HUD_NOTICE_PACKET_BANK, notice) == 104 &&
-    offsetof(HUD_NOTICE_PACKET_BANK, notice_modes) == 424 &&
-    offsetof(HUD_NOTICE_PACKET_BANK, portrait) == 488 &&
-    offsetof(HUD_NOTICE_PACKET_BANK, portrait_tiles) == 568 &&
-    offsetof(HUD_NOTICE_PACKET_BANK, portrait_modes) == 616 ? 1 : -1];
+typedef char hud_notice_packet_bank_layout_check[sizeof(SPRT) == 20 && sizeof(TILE) == 16 && sizeof(POLY_FT4) == 40 && sizeof(DR_TPAGE) == 8 && sizeof(HUD_NOTICE_PACKET_BANK) == 632 && offsetof(HUD_NOTICE_PACKET_BANK, prefix.panel.tiles) == 40 && offsetof(HUD_NOTICE_PACKET_BANK, prefix.panel.modes) == 88 && offsetof(HUD_NOTICE_PACKET_BANK, notice) == 104 && offsetof(HUD_NOTICE_PACKET_BANK, notice_modes) == 424 && offsetof(HUD_NOTICE_PACKET_BANK, portrait) == 488 && offsetof(HUD_NOTICE_PACKET_BANK, portrait_tiles) == 568 && offsetof(HUD_NOTICE_PACKET_BANK, portrait_modes) == 616 ? 1 : -1];
 
 typedef struct
 {
@@ -202,12 +196,7 @@ typedef struct
     SPRT digits[4];
 } HUD_MARKER_PACKET_BANK;
 
-typedef char hud_marker_packet_bank_layout[
-    sizeof(HUD_MARKER_PACKET_BANK) == 5464 && sizeof(DR_TPAGE) == 8 &&
-    offsetof(HUD_MARKER_PACKET_BANK, lines) == 8 &&
-    offsetof(HUD_MARKER_PACKET_BANK, polylines) == 1032 &&
-    offsetof(HUD_MARKER_PACKET_BANK, labels) == 4104 &&
-    offsetof(HUD_MARKER_PACKET_BANK, digits) == 5384 ? 1 : -1];
+typedef char hud_marker_packet_bank_layout[sizeof(HUD_MARKER_PACKET_BANK) == 5464 && sizeof(DR_TPAGE) == 8 && offsetof(HUD_MARKER_PACKET_BANK, lines) == 8 && offsetof(HUD_MARKER_PACKET_BANK, polylines) == 1032 && offsetof(HUD_MARKER_PACKET_BANK, labels) == 4104 && offsetof(HUD_MARKER_PACKET_BANK, digits) == 5384 ? 1 : -1];
 
 typedef struct
 {

@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 typedef struct
 {
@@ -229,8 +230,8 @@ uint32 scene_overlay_poll_load(void)
     if (!game_runtime.display.mode)
     {
         PSX_RECT clear = {0, 240, 320, 16};
-        VSync(0);
-        ClearImage(&clear, 0, 0, 0);
+        psx_native_poll_events();
+        hd_ui_clear_display(&clear, 0);
         DrawSync(0);
     }
     game_runtime.display.background[0] = (uint8)(0);

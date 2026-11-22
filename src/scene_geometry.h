@@ -14,6 +14,7 @@ typedef struct
     uint16 pitch;
     uint32 vertex_count;
     uint16 vertices[7][2];
+    sint32 tile_origin_x, tile_origin_z;
     uint32 tile_base_x, tile_base_z;
     uint32 tile_offset_x, tile_offset_z;
     uint32 first_column, first_row;
@@ -21,7 +22,10 @@ typedef struct
     uint32 row_mask[32];
 } SCENE_TERRAIN_VIEW;
 
-enum { SCENE_TERRAIN_TILE_CAPACITY = 31 * 31 };
+enum
+{
+    SCENE_TERRAIN_TILE_CAPACITY = 31 * 31
+};
 
 typedef struct
 {
@@ -44,16 +48,32 @@ typedef struct
     SVECTOR vertex[SCENE_BLEND_VERTEX_CAPACITY];
 } SCENE_VERTEX_BLEND_WORK;
 
-enum { SCENE_VERTEX_TRIPLE_BYTES = 20 };
+enum
+{
+    SCENE_VERTEX_TRIPLE_BYTES = 20
+};
 
 /* packed and component views share the same serialized bytes */
 typedef struct
 {
-    union { uint32 xy[3]; XY point[3]; };
     union
     {
-        struct { uint32 z01, z2; };
-        struct { sint16 z[3]; uint16 retained; };
+        uint32 xy[3];
+        XY point[3];
+    };
+
+    union
+    {
+        struct
+        {
+            uint32 z01, z2;
+        };
+
+        struct
+        {
+            sint16 z[3];
+            uint16 retained;
+        };
     };
 } SCENE_VERTEX_TRIPLE;
 
@@ -63,9 +83,7 @@ typedef struct
     SCENE_VERTEX_TRIPLE group[SCENE_BLEND_VERTEX_CAPACITY / 3];
 } SCENE_VERTEX_BLEND_PACKED;
 
-typedef char scene_vertex_blend_packed_layout[
-    offsetof(SCENE_VERTEX_BLEND_PACKED, group) == 4 &&
-    sizeof(SCENE_VERTEX_BLEND_PACKED) == 624 ? 1 : -1];
+typedef char scene_vertex_blend_packed_layout[offsetof(SCENE_VERTEX_BLEND_PACKED, group) == 4 && sizeof(SCENE_VERTEX_BLEND_PACKED) == 624 ? 1 : -1];
 
 typedef struct
 {
@@ -76,9 +94,7 @@ typedef struct
 SCENE_VERTEX_BLEND_SOURCE scene_geometry_blend_source(uint32 first, uint32 second, int native_second, const RESOURCE_ASSET_SOURCE *first_source, const RESOURCE_ASSET_SOURCE *second_source);
 uint32 scene_geometry_blend_vertices(uint32 factor, SCENE_VERTEX_BLEND_SOURCE source, uint32 dst, const SCENE_VERTEX_BLEND_WORK *native_src1, SCENE_VERTEX_BLEND_WORK *native_out, SCENE_VERTEX_BLEND_PACKED *packed_out);
 
-typedef char scene_vertex_component_layout[
-    sizeof(SCENE_VERTEX_TRIPLE) == 20 && offsetof(SCENE_VERTEX_TRIPLE, point) == 0 &&
-    offsetof(SCENE_VERTEX_TRIPLE, z) == 12 && offsetof(SCENE_VERTEX_TRIPLE, retained) == 18 ? 1 : -1];
+typedef char scene_vertex_component_layout[sizeof(SCENE_VERTEX_TRIPLE) == 20 && offsetof(SCENE_VERTEX_TRIPLE, point) == 0 && offsetof(SCENE_VERTEX_TRIPLE, z) == 12 && offsetof(SCENE_VERTEX_TRIPLE, retained) == 18 ? 1 : -1];
 
 sint32 scene_geometry_read_vertex_count(const uint8 *data);
 SCENE_VERTEX_TRIPLE scene_geometry_read_vertex_triple(const uint8 *data);
@@ -89,8 +105,7 @@ typedef struct
     sint16 radius;
 } SCENE_MODEL_RADIUS_PREFIX;
 
-typedef char scene_model_radius_prefix_layout[
-    sizeof(SCENE_MODEL_RADIUS_PREFIX) == 4 && offsetof(SCENE_MODEL_RADIUS_PREFIX, radius) == 2 ? 1 : -1];
+typedef char scene_model_radius_prefix_layout[sizeof(SCENE_MODEL_RADIUS_PREFIX) == 4 && offsetof(SCENE_MODEL_RADIUS_PREFIX, radius) == 2 ? 1 : -1];
 
 typedef struct SCENE_SPRITE_MODEL_HEADER
 {
@@ -154,7 +169,10 @@ typedef struct
     uint32 reserved;
 } SCENE_SPRITE_PROJECTION;
 
-enum { SCENE_SPRITE_PROJECTION_CAPACITY = 33 };
+enum
+{
+    SCENE_SPRITE_PROJECTION_CAPACITY = 33
+};
 
 typedef struct
 {
@@ -165,8 +183,15 @@ typedef struct
     uint32 wire_bytes;
 } SCENE_SPRITE_PROJECTION_VIEW;
 
-enum { SCENE_SPRITE_PROJECTION_OFFSET = 32 };
-enum { SCENE_SUBDIV_SCRATCH_OFFSET = 0x230 };
+enum
+{
+    SCENE_SPRITE_PROJECTION_OFFSET = 32
+};
+
+enum
+{
+    SCENE_SUBDIV_SCRATCH_OFFSET = 0x230
+};
 
 typedef struct
 {
@@ -190,6 +215,7 @@ typedef struct
 } SCENE_MESH_PROJECTION;
 
 #pragma pack(push, 1)
+
 typedef struct
 {
     uint32 colors[3];
@@ -207,12 +233,10 @@ typedef struct
     uint8 normal_indices[4];
     uint32 uv[3];
 } SCENE_LIT_FACE_DATA;
+
 #pragma pack(pop)
 
-typedef char scene_mesh_face_data_layout_check[
-    sizeof(SCENE_PRELIT_TRIANGLE_DATA) == 24 && offsetof(SCENE_PRELIT_TRIANGLE_DATA, uv) == 12 &&
-    sizeof(SCENE_PRELIT_QUAD_DATA) == 28 && offsetof(SCENE_PRELIT_QUAD_DATA, uv) == 16 &&
-    sizeof(SCENE_LIT_FACE_DATA) == 16 && offsetof(SCENE_LIT_FACE_DATA, uv) == 4 ? 1 : -1];
+typedef char scene_mesh_face_data_layout_check[sizeof(SCENE_PRELIT_TRIANGLE_DATA) == 24 && offsetof(SCENE_PRELIT_TRIANGLE_DATA, uv) == 12 && sizeof(SCENE_PRELIT_QUAD_DATA) == 28 && offsetof(SCENE_PRELIT_QUAD_DATA, uv) == 16 && sizeof(SCENE_LIT_FACE_DATA) == 16 && offsetof(SCENE_LIT_FACE_DATA, uv) == 4 ? 1 : -1];
 
 typedef struct
 {
@@ -221,7 +245,28 @@ typedef struct
     uint32 *local_ot;
     uint16 ticks;
     uint16 depth_bias;
+    uint32 render_slot;
 } SCENE_MESH_CONTEXT;
+
+typedef struct
+{
+    uint32 prefix, projected_indices;
+    uint32 color[3], uv[3];
+} SCENE_MESH_TRIANGLE_FACE;
+
+typedef struct
+{
+    uint32 prefix, projected_indices;
+    uint32 color[4], uv[3];
+} SCENE_MESH_QUAD_FACE;
+
+typedef struct
+{
+    uint32 prefix, projected_indices;
+    SCENE_LIT_FACE_DATA data;
+} SCENE_LIT_MESH_FACE;
+
+SCENE_FACE_GROUP scene_model_face_group(const RESOURCE_ASSET_SOURCE *source, uint32 address, uint32 stride);
 
 typedef struct
 {
@@ -234,6 +279,7 @@ typedef struct
 {
     SCENE_FACE_GROUP faces;
     RESOURCE_ASSET_SOURCE vertices;
+    uint32 palette_pass, palette_owner;
 } SCENE_SUBDIV_INPUT;
 
 typedef uint32 (*SCENE_GEOMETRY_CALLBACK)(const SCENE_MESH_CONTEXT *context, SCENE_RENDER_STREAM *stream);
@@ -254,7 +300,6 @@ enum
     SCENE_GEOMETRY_MISSION_CAPACITY = SCENE_GEOMETRY_ACTOR_LIMIT + 1
 };
 
-
 typedef struct
 {
     uint8 model_index;
@@ -264,12 +309,14 @@ typedef struct
     uint8 selected;
     uint8 style;
     uint8 variant;
+    uint8 render_slot;
     const NATIVE_POSE *native_pose;
 } SCENE_GEOMETRY_DESCRIPTOR;
 
 typedef struct
 {
     uint8 flags;
+    uint8 render_slot;
     uint16 parameter;
     const SCENE_SPRITE_MODEL_HEADER *const *lod_model_headers;
     uint32 lod_header_count;
@@ -280,6 +327,7 @@ typedef struct
     sint16 y;
     sint16 z;
     const SCENE_SPRITE_MODEL_HEADER *model_data;
+    NATIVE_POSE world_pose;
 } SCENE_GEOMETRY_SPRITE;
 
 typedef union
@@ -288,10 +336,7 @@ typedef union
     uint32 packed[4];
 } SCENE_GEOMETRY_ROTATION;
 
-typedef char SCENE_GEOMETRY_ROTATION_LAYOUT_CHECK[
-    sizeof(SCENE_GEOMETRY_ROTATION) == 20 &&
-    sizeof(((SCENE_GEOMETRY_ROTATION *)0)->component) == 18 &&
-    sizeof(((SCENE_GEOMETRY_ROTATION *)0)->packed) == 16 ? 1 : -1];
+typedef char SCENE_GEOMETRY_ROTATION_LAYOUT_CHECK[sizeof(SCENE_GEOMETRY_ROTATION) == 20 && sizeof(((SCENE_GEOMETRY_ROTATION *)0)->component) == 18 && sizeof(((SCENE_GEOMETRY_ROTATION *)0)->packed) == 16 ? 1 : -1];
 
 typedef struct
 {
@@ -300,11 +345,14 @@ typedef struct
     const SCENE_MESH_MODEL_HEADER *const *lod_model_headers;
     const RESOURCE_ASSET_SOURCE *lod_model_sources;
     uint32 lod_header_count;
+    sint32 hd_aircraft;
     uint32 level;
     uint32 vertices_address;
     RESOURCE_ASSET_SOURCE vertex_source;
     RESOURCE_ASSET_SOURCE model_source;
     const SCENE_MESH_MODEL_HEADER *model_data;
+    uint32 render_slot;
+    NATIVE_POSE world_pose;
     SCENE_GEOMETRY_ROTATION rotation;
     GAME_FIXED_VECTOR translation;
     SCENE_GEOMETRY_CALLBACK callback;
@@ -322,6 +370,10 @@ typedef struct
     SCENE_GEOMETRY_ROTATION rotation;
     GAME_FIXED_VECTOR translation;
     SCENE_GEOMETRY_ROTATION light_rotation;
+    NATIVE_POSE world_pose;
+    VECTORF relative_angles, relative_offset;
+    uint32 render_slot, view_relative;
+    sint32 hd_only;
     FLIGHT_CONTROL *effect;
     SCENE_GEOMETRY_COMPOSITE_CALLBACK callback;
 } SCENE_GEOMETRY_COMPOSITE;
@@ -355,6 +407,9 @@ uint32 scene_geometry_composite_level(const SCENE_GEOMETRY_COMPOSITE_BUFFER *buf
 void scene_geometry_end_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *buffer, uint32 index);
 void scene_geometry_interpolate_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entries, SCENE_RENDER_STREAM *stream);
 void scene_geometry_draw_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entries, uint16 ticks, SCENE_RENDER_STREAM *stream);
+sint32 scene_geometry_hd_aircraft_vertices(const SCENE_GEOMETRY_COMPOSITE *input, RESOURCE_ASSET_SOURCE vertices[5], RESOURCE_ASSET_SOURCE targets[10]);
+void scene_geometry_hd_mesh(const SCENE_GEOMETRY_MESH *input, SCENE_GEOMETRY_MESH *mesh, RESOURCE_ASSET_SOURCE *target);
+uint32 scene_geometry_prelit_factor(const FLIGHT_CONTROL *effect, uint16 ticks);
 uint32 scene_geometry_blend_axes(sint32 count, sint32 mode, const uint32 source[5], uint32 dst, SCENE_VERTEX_BLEND_WORK *workspace, const RESOURCE_ASSET_SOURCE *parent);
 uint32 scene_geometry_blend_pair(sint32 count, const uint32 source[2], uint32 dst, const RESOURCE_ASSET_SOURCE *parent);
 uint32 scene_geometry_blend_signed_axis(sint32 count, const uint32 source[3], uint32 dst, const RESOURCE_ASSET_SOURCE *parent);
@@ -364,20 +419,45 @@ void scene_geometry_draw_meshes(const SCENE_GEOMETRY_MESH *entries, SCENE_RENDER
 
 void scene_geometry_interpolate_sprites(SCENE_GEOMETRY_SPRITE *entries, SCENE_RENDER_STREAM *stream);
 void scene_geometry_draw_sprites(const SCENE_GEOMETRY_SPRITE *entries, SCENE_RENDER_STREAM *stream);
+RESOURCE_ASSET_SOURCE scene_sprite_vertex_input(const SCENE_GEOMETRY_SPRITE *entry, uint32 address);
 
 uint32 scene_geometry_collect_primary(SCENE_GEOMETRY_DESCRIPTOR *entries);
 void scene_geometry_collect_secondary(SCENE_GEOMETRY_DESCRIPTOR *entries);
 void scene_geometry_collect_mission_primary(SCENE_GEOMETRY_DESCRIPTOR *entries);
 
 uint32 scene_geometry_draw_mesh_style_1(const SCENE_MESH_CONTEXT *state, SCENE_RENDER_STREAM *stream);
+
+enum
+{
+    SCENE_MESH_BILLBOARD_Z = -30,
+    SCENE_MESH_BILLBOARD_WIDTH = 8,
+    SCENE_MESH_BILLBOARD_MIN_SIZE = 3
+};
+
+enum
+{
+    SCENE_MESH_GLOW_Z = -32,
+    SCENE_MESH_GLOW_WIDTH = 30,
+    SCENE_MESH_GLOW_MIN_SIZE = 8
+};
+
+typedef struct
+{
+    POLY_G4 first;
+    POINT_C second[4];
+} SCENE_GLOW_PAIR_PACKET;
+
+typedef struct
+{
+    SCENE_GLOW_PAIR_PACKET pair[3];
+} SCENE_GLOW_PACKET_BATCH;
+
 uint32 scene_geometry_draw_mesh_style_2(const SCENE_MESH_CONTEXT *state, SCENE_RENDER_STREAM *stream);
 uint32 scene_geometry_draw_mesh_style_3(const SCENE_MESH_CONTEXT *object, SCENE_RENDER_STREAM *stream);
 uint32 scene_geometry_draw_mesh_style_4(const SCENE_MESH_CONTEXT *object, SCENE_RENDER_STREAM *stream);
 uint32 scene_geometry_draw_mesh_style_5(const SCENE_MESH_CONTEXT *object, SCENE_RENDER_STREAM *stream);
 void scene_geometry_draw_composite_variant_1(const SCENE_MESH_CONTEXT *state, FLIGHT_CONTROL *record, SCENE_RENDER_STREAM *stream);
 void scene_geometry_draw_composite_variant_2(const SCENE_MESH_CONTEXT *state, FLIGHT_CONTROL *effect, SCENE_RENDER_STREAM *stream);
-
-
 
 uint32 scene_draw_clip_mask(uint32 ordering, uint32 packet, const PSX_RECT *rectangle, const XY *offset);
 
@@ -391,7 +471,6 @@ uint32 scene_geometry_emit_bucket_copies(uint32 ordering, uint32 packet);
 
 void scene_geometry_build_plane_view(const uint32 position[3], const uint16 angles[3], const uint16 viewport_size[2], SCENE_TERRAIN_VIEW *view);
 
-
 enum
 {
     SCENE_LIGHT_POLYGON_CAPACITY = 12,
@@ -402,10 +481,9 @@ void scene_terrain_change_tile(uint32 kind, uint32 index, sint32 value);
 
 uint32 scene_terrain_polygon_has_consistent_winding(const uint32 points[][4], uint32 count);
 
-void scene_terrain_draw_tiles(const SCENE_TERRAIN_TILE *records, uint32 tile_count, const TERRAIN_MODEL_TABLE *models, const uint32 origin[3], uint32 *previous, uint32 *current, SCENE_RENDER_STREAM *stream);
+void scene_terrain_draw_tiles(const SCENE_TERRAIN_TILE *records, uint32 tile_count, const TERRAIN_MODEL_TABLE *models, const uint32 origin[3], uint32 *previous, uint32 *current, SCENE_RENDER_STREAM *stream, uint32 palette_pass);
 uint32 scene_subdiv_draw_flat_quad(SCENE_SUBDIV_SCRATCH_HEADER *scratch, SCENE_RENDER_STREAM *stream, const SCENE_SUBDIV_INPUT *input, const SCENE_SPRITE_PROJECTION_VIEW *projection);
 void scene_subdiv_draw_gouraud_quad(SCENE_SUBDIV_SCRATCH_HEADER *scratch, SCENE_RENDER_STREAM *stream, const SCENE_SUBDIV_INPUT *input, const SCENE_SPRITE_PROJECTION_VIEW *projection);
-
 
 void scene_geometry_place_tile_view(SCENE_TERRAIN_VIEW *view);
 uint32 scene_terrain_collect_tiles(const uint16 *tiles, SCENE_TERRAIN_TILE *records, const SCENE_TERRAIN_VIEW *view);

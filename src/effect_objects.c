@@ -1,6 +1,7 @@
 #include <stdlib.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 typedef struct
 {
@@ -43,6 +44,7 @@ static EFFECT_OBJECT *effect_object_allocate(uint32 flags, uint32 owner, const N
     value = effect_actor_tracking.source_count[flags & 63];
     effect_actor_tracking.source_count[flags & 63] = (uint8)(value + 1);
     slot = effect_objects.slot + index;
+    hd_mission_forget(MISSION_ACTOR_COUNT + index);
     slot->kind = (uint8)(0);
     slot->phase = (uint16)(0);
     slot->ticks = (uint16)(0);

@@ -1,6 +1,7 @@
 #include <stdlib.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 typedef struct
 {
@@ -699,6 +700,7 @@ static void mission_script_run(MISSION_SCRIPT_CURSOR cursor)
                     actor_index_table = 0;
                     pose_owner_object = mission_actor((actor_index_table + ((uint32)((sint32)(index * 4) >> 2))));
                     actor_traits_object = mission_actor_traits((actor_index_table + ((uint32)((sint32)(index * 4) >> 2))));
+                    hd_mission_forget(index);
                     pose_owner_object->pose = pose.pose;
                     i = 6;
                 }
