@@ -1,6 +1,7 @@
 #include <stddef.h>
 
 #include "game_functions.h"
+#include "hd.h"
 
 typedef struct
 {
@@ -463,6 +464,8 @@ void subtitles_submit_frame(void)
     ot = game_runtime.mission_control.ot;
     packet = game_runtime.mission_control.packet_cur;
     result = subtitles_draw(ot, packet);
+    if (game_runtime.subtitles.descriptor_id == 0 && result > packet)
+        hd_hud_anchor_packets(mission_native_packet_span(packet, result - packet), result - packet, 1);
     game_runtime.mission_control.packet_cur = (uint32)(result);
     {
         (void)(uint32)(result);

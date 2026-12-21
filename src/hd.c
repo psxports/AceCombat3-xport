@@ -1,5 +1,6 @@
 #include "hd.h"
 #include "effect_events.h"
+#include "hd_flares.h"
 #include "hud_instruments.h"
 #include "particles.h"
 #include "psx_gpu.h"
@@ -104,6 +105,13 @@ typedef struct
 struct HD_RENDERER
 {
     VID_SHADER *shader;
+    HD_FLARES *flares;
+    VID_SHADER *heat_shader;
+    VID_TARGET *heat_image;
+    VID_TEXTURE *heat_pattern;
+    VID_MATERIAL *heat_material;
+    VID_GEOMETRY *heat_geometry;
+    sint32 heat_width, heat_height;
     VID_TEXTURE *vram;
     uint16 *vram_words;
     VID_TEXTURE *depth_palettes, *morph;
@@ -270,6 +278,7 @@ static const char hd_ui_vertex[] = "layout(location=0) in vec4 aPos;\n"
                                    "        screen.x = uDraw[18].x + (screen.x - uDraw[18].x) * uDraw[18].z;\n"
                                    "    } else if (aTex.w > 1u && aTex.w < 10u) screen = skyStroke();\n"
                                    "    gl_Position = vec4(screen * uDraw[1].xy + uDraw[1].zw, depth, 1.0);\n"
+                                   "    if (aTex.w == 17u) gl_Position.x += aPos.z * (2.0 * uDraw[2].z);\n"
                                    "    vScreen = screen; vClip = uDraw[0]; vTexture = aTex.xyz;\n"
                                    "    vImageRegion = aSkyGrid;\n"
                                    "    vUV = aUV; vColor = aColor; vDepth = 1.0; vFog = vec2(0.0);\n"
@@ -541,6 +550,12 @@ void hd_free(HD_RENDERER *renderer)
 {
     if (!renderer)
         return;
+    hd_flares_free(renderer->flares);
+    vid_mat_free(renderer->heat_material);
+    vid_mesh_free(renderer->heat_geometry);
+    vid_target_free(renderer->heat_image);
+    vid_tex_free(renderer->heat_pattern);
+    vid_shader_free(renderer->heat_shader);
     hd_free_static_mips(renderer);
     for (uint32 i = 0; i < 4; ++i)
         vid_mat_free(renderer->material[i]);
@@ -572,12 +587,14 @@ HD_RENDERER *hd_create(void)
     HD_RENDERER *renderer = calloc(1, sizeof(*renderer));
     if (!renderer)
         return NULL;
+    const HD_FLARES_CONFIG flare_config = {.mode = HD_FLARES_PASSTHROUGH};
+    renderer->flares = hd_flares_create(&flare_config);
     renderer->vram = vid_tex_create_fmt(GPU_VRAM_WIDTH, GPU_VRAM_HEIGHT, VID_RGBA5551);
     renderer->vram_words = malloc(GPU_VRAM_WIDTH * GPU_VRAM_HEIGHT * sizeof(*renderer->vram_words));
     renderer->depth_palettes = vid_tex_create_fmt(HD_DEPTH_PALETTE_W, (HD_FOG_ANIMATION_BAND + 1) * HD_DEPTH_PALETTE_H, VID_RGBA5551);
     renderer->morph = vid_tex_create_fmt(HD_MORPH_WIDTH, HD_MORPH_ROWS, VID_RGBA32F);
     renderer->shader = vid_shader_create(hd_mesh_vertex, hd_mesh_fragment);
-    if (!renderer->vram || !renderer->vram_words || !renderer->depth_palettes || !renderer->morph || !renderer->shader)
+    if (!renderer->flares || !renderer->vram || !renderer->vram_words || !renderer->depth_palettes || !renderer->morph || !renderer->shader)
     {
         hd_free(renderer);
         return NULL;
@@ -1604,7 +1621,10 @@ enum
 {
     HD_ENGINE_EMITTERS = 2,
     HD_ENGINE_QUADS = 2,
-    HD_ENGINE_DRAWS = (SCENE_GEOMETRY_ANIMATED_CAPACITY - 1) * HD_ENGINE_EMITTERS * HD_ENGINE_QUADS
+    HD_ENGINE_DRAWS = (SCENE_GEOMETRY_ANIMATED_CAPACITY - 1) * HD_ENGINE_EMITTERS * HD_ENGINE_QUADS,
+    HD_HEAT_SEGMENTS = 16,
+    HD_HEAT_POINTS = HD_ENGINE_EMITTERS * HD_HEAT_SEGMENTS,
+    HD_HEAT_CAPACITY = (SCENE_GEOMETRY_ANIMATED_CAPACITY - 1) * HD_HEAT_POINTS
 };
 
 typedef struct
@@ -1635,9 +1655,9 @@ typedef struct
 typedef struct
 {
     const uint32 *packet;
-    SVECTOR corners[2][4];
+    VECTORF corners[2][4];
     HD_EFFECT_SURFACE surface;
-    uint8 continuous;
+    uint8 continuous, seen;
 } HD_ENGINE_FACE;
 
 typedef struct
@@ -1645,6 +1665,13 @@ typedef struct
     HD_ENGINE_FACE *faces;
     uint32 slot;
 } HD_ENGINE_DRAW;
+
+typedef struct
+{
+    VECTORF position[2];
+    float pattern_row[2];
+    uint8 seen, continuous;
+} HD_HEAT_SEGMENT;
 
 typedef struct
 {
@@ -1925,6 +1952,8 @@ static struct
     HD_ENGINE_FACE engines[MISSION_ACTOR_COUNT][HD_ENGINE_EMITTERS][HD_ENGINE_QUADS];
     HD_ENGINE_DRAW engine_draws[HD_ENGINE_DRAWS / HD_ENGINE_QUADS];
     uint32 engine_count;
+    HD_HEAT_SEGMENT heat[MISSION_ACTOR_COUNT][HD_ENGINE_EMITTERS][HD_HEAT_SEGMENTS];
+    uint32 heat_count;
     const void *engine_first;
     size_t engine_bytes;
     XY engine_center;
@@ -1980,6 +2009,7 @@ static struct
     size_t render_bytes;
     XY render_center;
     HD_WORLD_POSE camera[2];
+    NATIVE_POSE source_camera;
     GAME_CAMERA_PROJ projection;
     const uint32 *hud_first;
     const void *shake_bars;
@@ -2079,6 +2109,7 @@ typedef struct
     uint8 tunnel;
     uint8 sky_source;
     sint8 anchor;
+    uint8 wide_clip;
 } HD_UI_BATCH;
 
 typedef struct
@@ -2088,7 +2119,7 @@ typedef struct
     uint8 copy_page;
     uint8 tunnel;
     sint8 anchor;
-    uint8 hud_motion;
+    uint8 hud_motion, wide_clip;
     float hud_to[4][2], hud_delta[4][2], hud_tape_y;
 } HD_UI_PRIMITIVE;
 
@@ -2147,11 +2178,30 @@ static struct
         uint32 count, key;
     } bindings[MISSION_ACTOR_COUNT * 4 + 96 + 96];
     uint32 bank, used;
+    struct
+    {
+        const void *first;
+        size_t bytes;
+        sint8 edge;
+    } anchors[8];
+    uint32 anchor_count;
 } hd_hud;
 
 sint32 hd_hud_active(void)
 {
     return hd_mission.step_open && hd_mission.view_seen;
+}
+
+void hd_hud_anchor_packets(const void *packet, size_t bytes, sint32 edge)
+{
+    if (!hd_hud_active() || !packet || !bytes)
+        return;
+    XASSERT(hd_hud.anchor_count < sizeof(hd_hud.anchors) / sizeof(*hd_hud.anchors));
+    if (hd_hud.anchor_count == sizeof(hd_hud.anchors) / sizeof(*hd_hud.anchors))
+        return;
+    hd_hud.anchors[hd_hud.anchor_count].first = packet;
+    hd_hud.anchors[hd_hud.anchor_count].bytes = bytes;
+    hd_hud.anchors[hd_hud.anchor_count++].edge = (sint8)edge;
 }
 
 void hd_hud_points(uint32 key, uint32 count, const XY *original, const float (*screen)[2])
@@ -2187,6 +2237,8 @@ static void hd_hud_observe(HD_UI_PRIMITIVE *captured, const void *packet, uint32
         if (offset >= stride * hd_hud.bindings[i].count || offset % stride != 0)
             continue;
         uint32 key = hd_hud.bindings[i].key;
+        if (key >= HD_HUD_COMPASS && key < HD_HUD_ATTITUDE)
+            captured->wide_clip = 1;
         const HD_HUD_POINTS_RECORD *now = &hd_hud.points[hd_hud.bank][key];
         const HD_HUD_POINTS_RECORD *before = &hd_hud.points[hd_hud.bank ^ 1u][key];
         if (before->count != now->count)
@@ -2512,6 +2564,7 @@ void hd_mission_reset(void)
     hd_mission.shadow_ready = 0;
     if (hd_mission.renderer)
     {
+        hd_flares_reset(hd_mission.renderer->flares);
         hd_free_static_mips(hd_mission.renderer);
         hd_mission.renderer->unfogged_palette = NULL;
         hd_mission.renderer->depth_palette_ready = 0;
@@ -2550,6 +2603,8 @@ void hd_mission_reset(void)
     hd_mission.trail_count = 0;
     hd_mission.trail_bytes = 0;
     hd_mission.engine_count = 0;
+    hd_mission.heat_count = 0;
+    memset(hd_mission.heat, 0, sizeof(hd_mission.heat));
     memset(hd_mission.engines, 0, sizeof(hd_mission.engines));
     hd_mission.halo = (HD_HALO){0};
     hd_mission.drift_count = hd_mission.drift_primitives = 0;
@@ -2605,6 +2660,7 @@ void hd_mission_reseed(void)
 {
     if (!hd_mission.renderer)
         return;
+    hd_flares_reset(hd_mission.renderer->flares);
     hd_mission.cockpit_effect.previous_mask = 0;
     memset(hd_mission.cockpit_effect.rewind, 0, sizeof(hd_mission.cockpit_effect.rewind));
     hd_mission.shadow_ready = 0;
@@ -2613,7 +2669,21 @@ void hd_mission_reseed(void)
     hd_ui_frames[0].dirty = hd_ui_frames[1].dirty = hd_sky_frame.dirty = 1;
     memset(hd_hud.points, 0, sizeof(hd_hud.points));
     hd_hud.used = 0;
+    hd_hud.anchor_count = 0;
     hd_mission.view_continuous = 0;
+    for (uint32 slot = 0; slot < MISSION_ACTOR_COUNT; ++slot)
+    {
+        for (uint32 emitter = 0; emitter < HD_ENGINE_EMITTERS; ++emitter)
+        {
+            for (uint32 i = 0; i < HD_HEAT_SEGMENTS; ++i)
+            {
+                HD_HEAT_SEGMENT *segment = &hd_mission.heat[slot][emitter][i];
+                segment->position[0] = segment->position[1];
+                segment->pattern_row[0] = segment->pattern_row[1];
+                segment->continuous = 0;
+            }
+        }
+    }
     memset(hd_mission.shake, 0, sizeof(hd_mission.shake));
     hd_mission.sky_tunnel.continuous = 0;
     hd_mission.sky_tunnel.rewind = 0;
@@ -2855,6 +2925,7 @@ static void hd_ui_record_primitive(HD_UI_FRAME *frame, const void *packet, const
         frame->feedback = 1;
     }
     captured->hud_motion = 0;
+    captured->wide_clip = 0;
     captured->hud_tape_y = -1.0f;
     if (frame->hud && packet)
     {
@@ -2863,6 +2934,17 @@ static void hd_ui_record_primitive(HD_UI_FRAME *frame, const void *packet, const
         hd_hud_observe(captured, packet, half);
     }
     captured->anchor = frame->hud ? (sint8)hud_hd_anchor(packet, (uint32)(frame - hd_ui_frames)) : 0;
+    if (frame->hud && packet)
+    {
+        for (uint32 i = 0; i < hd_hud.anchor_count; ++i)
+        {
+            if ((uintptr_t)packet - (uintptr_t)hd_hud.anchors[i].first < hd_hud.anchors[i].bytes)
+            {
+                captured->anchor = hd_hud.anchors[i].edge;
+                break;
+            }
+        }
+    }
     frame->mask_check |= (primitive->mask & 2u) != 0;
 }
 
@@ -3128,7 +3210,7 @@ static void hd_ui_observe(void *context, const GpuDrawPrimitive *primitive)
         for (uint32 i = 0; i < hd_mission.engine_count; ++i)
         {
             HD_ENGINE_DRAW *draw = &hd_mission.engine_draws[i];
-            if ((uintptr_t)packet - (uintptr_t)draw->faces[0].packet >= HD_ENGINE_QUADS * sizeof(POLY_G4))
+            if (!draw->faces[0].packet || (uintptr_t)packet - (uintptr_t)draw->faces[0].packet >= HD_ENGINE_QUADS * sizeof(POLY_G4))
                 continue;
             for (uint32 j = 0; j < HD_ENGINE_QUADS; ++j)
                 if (draw->faces[j].packet == packet)
@@ -3649,7 +3731,14 @@ static uint32 hd_ui_emit_at(VID_VERTEX2D *out, const HD_UI_PRIMITIVE *captured, 
         points[i].pos[1] += dx * half;
     }
     for (uint32 i = 0; i < 6; ++i)
+    {
         out[i] = points[order[i]];
+        if (captured->anchor == HD_HUD_ANCHOR_BRIDGE)
+        {
+            out[i].tex[3] = 17;
+            out[i].pos[2] = ((order[i] & 1u) != 0u) == (b.pos[0] > a.pos[0]) ? 1.0f : -1.0f;
+        }
+    }
     return 6;
 }
 
@@ -3911,8 +4000,9 @@ static sint32 hd_ui_prepare(sint32 mask_batches)
         current.feedback = (primitive->flags & HD_DRAW_FEEDBACK) != 0;
         current.mask = primitive->mask;
         current.anchor = captured->anchor;
+        current.wide_clip = captured->wide_clip;
         HD_UI_BATCH *last = hd_ui_frame->batches ? &hd_ui_frame->batch[hd_ui_frame->batches - 1] : NULL;
-        if (!current.blend && last && !last->copy_page && !last->tunnel && !last->sky_source && !last->blend && last->feedback == current.feedback && (!mask_batches || (last->mask == current.mask && ((current.mask & 1u) || (!current.textured && !last->textured)))) && last->window == current.window && last->anchor == current.anchor && !memcmp(last->clip, current.clip, sizeof(current.clip)))
+        if (!current.blend && last && !last->copy_page && !last->tunnel && !last->sky_source && !last->blend && last->feedback == current.feedback && (!mask_batches || (last->mask == current.mask && ((current.mask & 1u) || (!current.textured && !last->textured)))) && last->window == current.window && last->anchor == current.anchor && last->wide_clip == current.wide_clip && !memcmp(last->clip, current.clip, sizeof(current.clip)))
             last->count += count;
         else
             hd_ui_frame->batch[hd_ui_frame->batches++] = current;
@@ -4592,14 +4682,16 @@ static sint32 hd_ui_draw_frame(VID_RECT viewport, sint32 original_aspect, float 
         }
         for (uint32 edge = 0; edge < 4; ++edge)
             data[0][edge] = (float)batch->clip[edge];
-        if (sky_margin > 0.0f)
+        const float wide_margin = batch->wide_clip ? (1.0f / x_scale - hd_ui_frame->source.w) * 0.5f : sky_margin;
+        if (wide_margin > 0.0f)
         {
             if (batch->clip[0] == 0)
-                data[0][0] -= sky_margin;
+                data[0][0] -= wide_margin;
             if (batch->clip[2] == hd_ui_frame->source.w)
-                data[0][2] += sky_margin;
+                data[0][2] += wide_margin;
         }
-        data[1][2] = -half_width + batch->anchor * (1.0f - half_width);
+        const float anchor = batch->anchor == HD_HUD_ANCHOR_BRIDGE ? 0.0f : (float)batch->anchor;
+        data[1][2] = -half_width + anchor * (1.0f - half_width);
         data[4][0] = (float)batch->window;
         if ((!batch->blend || batch->textured) && !hd_ui_submit(hd_ui_frame->geometry, batch, data, 0, stencil))
             return -1;
@@ -4861,6 +4953,15 @@ void hd_mission_begin_step(void)
     hd_mission.trail_count = 0;
     hd_mission.trail_bytes = 0;
     hd_mission.engine_count = 0;
+    hd_mission.heat_count = 0;
+    for (uint32 slot = 0; slot < MISSION_ACTOR_COUNT; ++slot)
+    {
+        for (uint32 emitter = 0; emitter < HD_ENGINE_EMITTERS; ++emitter)
+        {
+            for (uint32 i = 0; i < HD_HEAT_SEGMENTS; ++i)
+                hd_mission.heat[slot][emitter][i].seen = 0;
+        }
+    }
     hd_mission.halo.bytes = 0;
     hd_mission.drift_count = hd_mission.drift_primitives = 0;
     hd_mission.drift_bytes = 0;
@@ -4902,6 +5003,7 @@ void hd_mission_begin_step(void)
                 HD_ENGINE_FACE *face = &hd_mission.engines[i][emitter][j];
                 face->packet = NULL;
                 face->surface.observed = 0;
+                face->seen = 0;
             }
         }
     for (uint32 i = 0; i < PARTICLE_CAPACITY; ++i)
@@ -4938,6 +5040,7 @@ void hd_mission_begin_step(void)
     hd_mission.view_seen = 0;
     hd_hud.bank ^= 1u;
     hd_hud.used = 0;
+    hd_hud.anchor_count = 0;
     memset(hd_hud.points[hd_hud.bank], 0, sizeof(hd_hud.points[0]));
     hd_mission.step_open = 1;
 }
@@ -5336,11 +5439,18 @@ sint32 hd_mission_capture_hud(const DRAWENV *environment, uint32 bank)
     gpu_add_draw_observer_packet_range(hd_mission.particle_packets, hd_mission.particle_bytes);
     gpu_add_draw_observer_packet_range(hd_mission.trail_packets, hd_mission.trail_bytes);
     hd_mission.engine_bytes = 0;
-    if (hd_mission.engine_count)
+    hd_mission.engine_first = NULL;
+    for (uint32 i = 0; i < hd_mission.engine_count; ++i)
     {
-        hd_mission.engine_first = hd_mission.engine_draws[0].faces[0].packet;
-        const void *last = hd_mission.engine_draws[hd_mission.engine_count - 1].faces[0].packet;
-        hd_mission.engine_bytes = (uintptr_t)last - (uintptr_t)hd_mission.engine_first + HD_ENGINE_QUADS * sizeof(POLY_G4);
+        const void *packet = hd_mission.engine_draws[i].faces[0].packet;
+        if (!packet)
+            continue;
+        if (!hd_mission.engine_first)
+            hd_mission.engine_first = packet;
+        hd_mission.engine_bytes = (uintptr_t)packet - (uintptr_t)hd_mission.engine_first + HD_ENGINE_QUADS * sizeof(POLY_G4);
+    }
+    if (hd_mission.engine_bytes)
+    {
         gpu_add_draw_observer_packet_range(hd_mission.engine_first, hd_mission.engine_bytes);
     }
     gpu_add_draw_observer_packet_range(hd_mission.halo.first, hd_mission.halo.bytes);
@@ -5365,10 +5475,10 @@ sint32 hd_mission_capture_hud(const DRAWENV *environment, uint32 bank)
 
 void hd_mission_capture_view(const NATIVE_POSE *camera, const GAME_CAMERA_PROJ *projection, uint32 mode, uint32 view_actor, uint32 shot_phase)
 {
-    hd_mission_capture_world_view(hd_world_pose(camera), projection, mode, view_actor, shot_phase);
+    hd_mission_capture_world_view(camera, hd_world_pose(camera), projection, mode, view_actor, shot_phase);
 }
 
-void hd_mission_capture_world_view(HD_WORLD_POSE pose, const GAME_CAMERA_PROJ *projection, uint32 mode, uint32 view_actor, uint32 shot_serial)
+void hd_mission_capture_world_view(const NATIVE_POSE *source, HD_WORLD_POSE pose, const GAME_CAMERA_PROJ *projection, uint32 mode, uint32 view_actor, uint32 shot_serial)
 {
     if (!hd_mission.step_open)
         return;
@@ -5377,8 +5487,9 @@ void hd_mission_capture_world_view(HD_WORLD_POSE pose, const GAME_CAMERA_PROJ *p
         hd_mission_reseed();
     hd_mission.camera[0] = same_view ? hd_mission.camera[1] : pose;
     hd_mission.camera[1] = pose;
+    hd_mission.source_camera = *source;
     for (uint32 axis = 0; axis < 3; ++axis)
-        hd_mission.terrain_anchor[axis] = pose.position[axis] & ~0xFFFu;
+        hd_mission.terrain_anchor[axis] = source->position[axis] & ~0xFFFu;
     hd_mission.projection = *projection;
     const sint16 *direction = game_runtime.mission_lighting.directions.m[0];
     hd_mission.mission_sun = (VECTORF){0};
@@ -5776,6 +5887,12 @@ void hd_mission_capture_aircraft(const SCENE_GEOMETRY_COMPOSITE *input, uint16 t
                 HD_ENGINE_FACE *face = &hd_mission.engines[slot][emitter][j];
                 memcpy(face->corners[0], face->corners[1], sizeof(face->corners[0]));
             }
+            for (uint32 j = 0; j < HD_HEAT_SEGMENTS; ++j)
+            {
+                HD_HEAT_SEGMENT *segment = &hd_mission.heat[slot][emitter][j];
+                segment->position[0] = segment->position[1];
+                segment->pattern_row[0] = segment->pattern_row[1];
+            }
         }
     }
     hd_capture_aircraft_light(aircraft, input, ticks);
@@ -5999,23 +6116,57 @@ void hd_mission_set_trail_packets(uint32 first, uint32 end, XY center)
     hd_mission.trail_center = center;
 }
 
-void hd_mission_capture_engine(uint32 slot, uint32 emitter, uint32 packet, const SVECTOR glow[2][4])
+void hd_mission_capture_engine(uint32 slot, uint32 emitter, uint32 packet, const VECTORF glow[2][4], uint32 color)
 {
     if (!hd_mission.view_seen || slot >= MISSION_ACTOR_COUNT || emitter >= HD_ENGINE_EMITTERS || hd_mission.engine_count >= HD_ENGINE_DRAWS / HD_ENGINE_QUADS)
         return;
-    const uint32 *source = mission_native_packet_span(packet, HD_ENGINE_QUADS * sizeof(POLY_G4));
+    const uint32 *source = packet ? mission_native_packet_span(packet, HD_ENGINE_QUADS * sizeof(POLY_G4)) : NULL;
     HD_ENGINE_FACE *faces = hd_mission.engines[slot][emitter];
-    if (!source || faces[0].packet)
+    if ((packet && !source) || faces[0].seen)
         return;
     for (uint32 i = 0; i < HD_ENGINE_QUADS; ++i)
     {
         HD_ENGINE_FACE *face = &faces[i];
-        face->packet = source + i * (sizeof(POLY_G4) / sizeof(*source));
+        face->packet = source ? source + i * (sizeof(POLY_G4) / sizeof(*source)) : NULL;
         memcpy(face->corners[0], face->continuous ? face->corners[1] : glow[i], sizeof(face->corners[0]));
         memcpy(face->corners[1], glow[i], sizeof(face->corners[1]));
+        const uint32 rgb = ((color & 255) << 16) | (color & 0xFF00) | ((color >> 16) & 255);
+        face->surface.color[0] = face->surface.color[3] = 0x030303;
+        face->surface.color[1] = 0x010101;
+        face->surface.color[2] = rgb;
+        if (face->packet)
+        {
+            const POLY_G4 *quad = (const POLY_G4 *)face->packet;
+            for (uint32 corner = 0; corner < 4; ++corner)
+            {
+                const RGBC shade = quad->p[corner].rgbc;
+                face->surface.color[corner] = ((uint32)shade.r << 16) | ((uint32)shade.g << 8) | shade.b;
+            }
+        }
+        face->surface.clip[0] = face->surface.clip[1] = -32768;
+        face->surface.clip[2] = face->surface.clip[3] = 32767;
+        face->surface.blend = 1;
+        face->surface.mask = 0;
+        face->surface.palette_bucket = HD_DEPTH_BUCKETS;
+        face->seen = 1;
     }
     hd_mission.engine_draws[hd_mission.engine_count++] = (HD_ENGINE_DRAW){faces, slot};
     hd_mission.engine_center = game_runtime.mission_view.center;
+}
+
+void hd_mission_capture_heat(uint32 slot, uint32 emitter, uint32 index, const VECTORF *point, uint32 pattern_row)
+{
+    if (!hd_mission.view_seen || slot >= MISSION_ACTOR_COUNT || emitter >= HD_ENGINE_EMITTERS || index >= HD_HEAT_SEGMENTS)
+        return;
+    HD_HEAT_SEGMENT *segment = &hd_mission.heat[slot][emitter][index];
+    if (segment->seen || hd_mission.heat_count >= HD_HEAT_CAPACITY)
+        return;
+    segment->position[0] = segment->continuous ? segment->position[1] : *point;
+    segment->position[1] = *point;
+    segment->pattern_row[0] = segment->continuous ? segment->pattern_row[1] : (float)pattern_row;
+    segment->pattern_row[1] = (float)pattern_row;
+    segment->seen = 1;
+    ++hd_mission.heat_count;
 }
 
 void hd_mission_capture_halo(uint32 slot, const SVECTOR *center, const SVECTOR rim[HD_HALO_SECTORS], uint32 first, const uint32 packets[HD_HALO_SECTORS], uint32 end)
@@ -6456,9 +6607,9 @@ void hd_mission_capture_segment(uint32 slot, const VECTOR points[2], const XY ce
     if (!source)
         return;
     HD_SEGMENT *segment = &hd_mission.segments[slot];
-    const HD_WORLD_POSE *camera = &hd_mission.camera[1];
+    const HD_WORLD_POSE camera = hd_world_pose(&hd_mission.source_camera);
     MATRIXF rotation;
-    QuatMatrixf(&camera->rotation, &rotation);
+    QuatMatrixf(&camera.rotation, &rotation);
     memcpy(segment->position[0], segment->position[1], sizeof(segment->position[0]));
     for (uint32 i = 0; i < 2; ++i)
     {
@@ -6469,7 +6620,7 @@ void hd_mission_capture_segment(uint32 slot, const VECTOR points[2], const XY ce
         {
             double offset = position[axis] * 4096.0;
             sint32 rounded = (sint32)(offset + (offset < 0.0 ? -0.5 : 0.5));
-            segment->position[1][i][axis] = camera->position[axis] + (uint32)rounded;
+            segment->position[1][i][axis] = camera.position[axis] + (uint32)rounded;
         }
     }
     if (!segment->continuous)
@@ -6642,7 +6793,9 @@ void hd_mission_end_step(void)
         for (uint32 emitter = 0; emitter < HD_ENGINE_EMITTERS; ++emitter)
         {
             for (uint32 j = 0; j < HD_ENGINE_QUADS; ++j)
-                hd_mission.engines[i][emitter][j].continuous = hd_mission.engines[i][emitter][j].surface.observed;
+                hd_mission.engines[i][emitter][j].continuous = hd_mission.engines[i][emitter][j].seen;
+            for (uint32 j = 0; j < HD_HEAT_SEGMENTS; ++j)
+                hd_mission.heat[i][emitter][j].continuous = hd_mission.heat[i][emitter][j].seen;
         }
     }
     hd_feedback_capture();
@@ -7340,7 +7493,18 @@ static float hd_engine_vertices(VID_VERTEX16 *vertices, const HD_ENGINE_FACE *fa
     float depth = 0.0f;
     for (uint32 i = 0; i < 4; ++i)
     {
-        corners[i] = hd_aircraft_effect_point(&face->corners[0][i], &face->corners[1][i], rotation, pose, phase);
+        const VECTORF *before = &face->corners[0][i], *after = &face->corners[1][i];
+        VECTORF local = {
+            before->vx + phase * (after->vx - before->vx),
+            before->vy + phase * (after->vy - before->vy),
+            before->vz + phase * (after->vz - before->vz),
+        };
+        ApplyMatrixf(rotation, &local, &local);
+        corners[i] = (VECTORF){
+            (local.vx + pose->translation.vx) * pose->scale,
+            (local.vy + pose->translation.vy) * pose->scale,
+            (local.vz + pose->translation.vz) * pose->scale,
+        };
         depth += corners[i].vz;
     }
     for (uint32 i = 0; i < 6; ++i)
@@ -7685,6 +7849,16 @@ static sint32 hd_draw_flare(const float projection[HD_DRAW_VECTORS][4], float ph
         return 0;
 
     HD_RENDERER *renderer = hd_mission.renderer;
+    float visibility = 1.0f;
+    if (foreground)
+    {
+        HD_FLARES_RESULT result;
+        if (!hd_flares_resolve(renderer->flares, NULL, &result) || !result.ready)
+            return -1;
+        visibility = result.constant_visibility;
+        if (visibility <= 0.0f)
+            return 0;
+    }
     HD_MESH *mesh = &hd_mission.flare_mesh[foreground];
     if (!mesh->geometry)
         mesh->geometry = vid_mesh_create_16(HD_FLARE_QUADS * 6u);
@@ -7741,7 +7915,7 @@ static sint32 hd_draw_flare(const float projection[HD_DRAW_VECTORS][4], float ph
             const float coefficient = style->coefficient / (4096.0f * focal);
             const float cx = x * coefficient, cy = y * coefficient;
             const float radius = style->radius / focal;
-            const uint32 shade = (uint32)fminf(power, 255.0f) * 0x010101u;
+            const uint32 shade = (uint32)(fminf(power, 255.0f) * visibility) * 0x010101u;
             const sint32 tiled = style->type < 2;
             for (uint32 part = 0; part < (tiled ? 4u : 1u); ++part)
             {
@@ -7758,14 +7932,15 @@ static sint32 hd_draw_flare(const float projection[HD_DRAW_VECTORS][4], float ph
                     return -1;
             }
         }
-        if (flash >= 1.0f)
+        const float visible_flash = flash * visibility;
+        if (visible_flash >= 1.0f)
         {
             const float right = 1.0f / projection[3][0], bottom = 1.0f / projection[3][1];
             points[0] = (VECTORF){-right, -bottom, 1.0f};
             points[1] = (VECTORF){right, -bottom, 1.0f};
             points[2] = (VECTORF){-right, bottom, 1.0f};
             points[3] = (VECTORF){right, bottom, 1.0f};
-            if (!hd_submit_flare_quad(mesh, &faces[count++], vertices, data, points, (uint32)flash * 0x010101u, 0x20, 0, 0, 0, 0, 0))
+            if (!hd_submit_flare_quad(mesh, &faces[count++], vertices, data, points, (uint32)visible_flash * 0x010101u, 0x20, 0, 0, 0, 0, 0))
                 return -1;
         }
     }
@@ -8338,12 +8513,17 @@ static sint32 hd_mission_draw_effects(float phase, const float projection[HD_DRA
         if (!aircraft->seen)
             continue;
         HD_POSE pose = hd_mission_aircraft_pose(aircraft, phase);
+        const float scale = (float)(1u << aircraft->mesh_level) / (float)(1u << aircraft->level);
+        pose.translation.vx *= scale;
+        pose.translation.vy *= scale;
+        pose.translation.vz *= scale;
+        pose.scale /= scale;
         MATRIXF rotation;
         QuatMatrixf(&pose.rotation, &rotation);
         for (uint32 j = 0; j < HD_ENGINE_QUADS; ++j)
         {
             const HD_ENGINE_FACE *face = &draw->faces[j];
-            if (!face->surface.observed)
+            if (!face->seen)
                 continue;
             float depth = hd_engine_vertices(vertices + mesh->count, face, &rotation, &pose, phase);
             if (!hd_queue_effect(&face->surface, mesh, &hd_mission.effect_faces[trails + i * HD_ENGINE_QUADS + j], data, hd_mission.engine_center, depth, stencil, 6))
@@ -8510,7 +8690,196 @@ sint32 hd_mission_draw_sky(VID_RECT viewport, float phase)
 static sint32 hd_mission_draw(VID_RECT viewport, float phase)
 {
     const uint32 parts = HD_MISSION_MESHES | HD_MISSION_AIRCRAFT | HD_MISSION_TERRAIN | HD_MISSION_FAR_TERRAIN | HD_MISSION_PARTICLES | HD_MISSION_TRAILS | HD_MISSION_ENGINES | HD_MISSION_HALO | HD_MISSION_DRIFT | HD_MISSION_RADIAL | HD_MISSION_EFFECT_MESH | HD_MISSION_SEGMENTS | HD_MISSION_COCKPIT_EFFECT | HD_MISSION_SCENE_HALO | HD_MISSION_BACKGROUND_FLARE | HD_MISSION_WEATHER | HD_MISSION_DETAIL_STRIPS | HD_MISSION_DETAIL_LINES | HD_MISSION_DETAIL_SPRITES | HD_MISSION_MESH_EFFECTS;
-    return hd_mission_draw_sky(viewport, phase) >= 0 && hd_mission_draw_world(viewport, phase, 0, parts) >= 0 && (!hd_ui_frame->valid || hd_ui_draw_frame(viewport, 0, phase) >= 0);
+    return hd_mission_draw_sky(viewport, phase) >= 0 && hd_mission_draw_world(viewport, phase, 0, parts) >= 0 &&
+           hd_mission_draw_heat(viewport, phase) >= 0 && (!hd_ui_frame->valid || hd_ui_draw_frame(viewport, 0, phase) >= 0);
+}
+
+sint32 hd_mission_prepare_heat(VID_RECT viewport)
+{
+    if (!hd_mission.heat_count)
+        return 1;
+    HD_RENDERER *renderer = hd_mission.renderer;
+    if (!renderer)
+        return 0;
+    if (!renderer->heat_shader)
+    {
+        static const char vertex[] =
+            "layout(location=0) in vec4 aPos; uniform vec4 uDraw[34];\n"
+            "out vec2 vUV; out vec4 vColor; out float vDepth; out vec2 vFog;\n"
+            "void main(){ vUV=mix(uDraw[1].xy,uDraw[1].zw,aPos.xy); gl_Position=vec4(vUV*uDraw[0].zw,0.0,1.0); vColor=vec4(1.0); vDepth=0.0; vFog=vec2(0.0); }\n";
+        static const char fragment[] =
+            "uniform vec4 uDraw[34]; uniform sampler2D uAux0;\n"
+            "float pattern(vec2 local, float row){\n"
+            "    vec2 uv=vec2(clamp(local.x+8.0,0.5,15.5),clamp(2.5-local.y,0.5,4.5));\n"
+            "    float base=floor(row);\n"
+            "    float a=texture(uAux0,(uv+vec2(0.0,base))/vec2(16.0,20.0)).r;\n"
+            "    float b=texture(uAux0,(uv+vec2(0.0,mod(base+1.0,16.0)))/vec2(16.0,20.0)).r;\n"
+            "    return mix(a,b,fract(row))*15.0+0.5;\n"
+            "}\n"
+            "void main(){\n"
+            "    vec2 offset=vec2(0.0); float total=0.0, strength=0.0, depth=1.0;\n"
+            "    for(int i=2;i<int(uDraw[0].y)+2;++i){\n"
+            "        vec4 point=uDraw[i]; vec2 local=vUV-point.xy;\n"
+            "        vec2 radius=local/vec2(8.0,2.5);\n"
+            "        float r2=dot(radius,radius); if(r2>=1.0) continue;\n"
+            "        float w=1.0-smoothstep(0.0,1.0,r2);\n"
+            "        vec2 shift=vec2(pattern(local,point.w)-(local.x+8.0),-local.y);\n"
+            "        offset+=shift*w; total+=w; strength=max(strength,w); depth=min(depth,point.z);\n"
+            "    }\n"
+            "    if(total<=0.0) discard;\n"
+            "    gl_FragDepth=depth;\n"
+            "    vec2 size=vec2(textureSize(uTex,0));\n"
+            "    vec2 shift=offset*(strength*uDraw[0].x/total);\n"
+            "    vec2 uv=clamp((gl_FragCoord.xy+shift)/size,0.5/size,1.0-0.5/size);\n"
+            "    outColor=vec4(texture(uTex,uv).rgb,1.0);\n"
+            "}\n";
+        renderer->heat_shader = vid_shader_create(vertex, fragment);
+    }
+    if (!renderer->heat_image)
+        renderer->heat_image = vid_target_create();
+    if (!renderer->heat_pattern)
+        renderer->heat_pattern = vid_tex_create_fmt(16, 20, VID_R8);
+    if (!renderer->heat_geometry)
+    {
+        renderer->heat_geometry = vid_mesh_create_2d(6);
+        if (renderer->heat_geometry)
+        {
+            static const float corners[6][2] = {{0,0},{1,0},{0,1},{0,1},{1,0},{1,1}};
+            VID_VERTEX2D *vertices = vid_mesh_data_2d(renderer->heat_geometry);
+            memset(vertices, 0, 6 * sizeof(*vertices));
+            for (uint32 i = 0; i < 6; ++i)
+                memcpy(vertices[i].pos, corners[i], sizeof(corners[i]));
+            vid_mesh_commit(renderer->heat_geometry);
+            vid_mesh_static(renderer->heat_geometry);
+        }
+    }
+    if (!renderer->heat_shader || !renderer->heat_image || !renderer->heat_pattern || !renderer->heat_geometry)
+        return 0;
+    // decode the original 4-bit remap texture, not the dynamically copied framebuffer palette
+    uint8 pattern[20][16];
+    for (uint32 y = 0; y < 20; ++y)
+    {
+        for (uint32 x = 0; x < 16; ++x)
+            pattern[y][x] = (uint8)(((VRAM[(256 + y) * GPU_VRAM_WIDTH + 448 + x / 4] >> ((x & 3u) * 4)) & 15u) * 17u);
+    }
+    uint8 *pixels = vid_tex_data(renderer->heat_pattern);
+    if (!renderer->heat_material || memcmp(pixels, pattern, sizeof(pattern)))
+    {
+        memcpy(pixels, pattern, sizeof(pattern));
+        vid_tex_commit(renderer->heat_pattern);
+    }
+    if (!renderer->heat_material)
+    {
+        renderer->heat_material = vid_mat_create();
+        if (!renderer->heat_material)
+            return 0;
+        VID_MATERIAL_DATA *material = vid_mat_data(renderer->heat_material);
+        material->shader = renderer->heat_shader;
+        material->texture = vid_target_texture(renderer->heat_image);
+        material->aux[0] = renderer->heat_pattern;
+        material->filter = VID_FILTER_LINEAR;
+        material->aux_filter[0] = VID_FILTER_LINEAR;
+        material->blend = VID_BLEND_NONE;
+        material->depth_test = 1;
+        material->depth_compare = VID_DEPTH_LEQUAL;
+        vid_mat_commit(renderer->heat_material);
+    }
+    if (renderer->heat_width != viewport.w || renderer->heat_height != viewport.h)
+    {
+        if (!vid_prepare_target(renderer->heat_image, viewport.w, viewport.h))
+            return 0;
+        renderer->heat_width = viewport.w;
+        renderer->heat_height = viewport.h;
+    }
+    return 1;
+}
+
+sint32 hd_mission_draw_heat(VID_RECT viewport, float phase)
+{
+    if (!hd_mission.heat_count)
+        return 0;
+    HD_RENDERER *renderer = hd_mission.renderer;
+    if (!renderer || !renderer->heat_geometry || !renderer->heat_material || viewport.w <= 0 || viewport.h <= 0)
+        return -1;
+    const float x_scale = 2.0f * viewport.h / (240.0f * viewport.w), y_scale = 2.0f / 240.0f;
+    const float focal = hd_mission.projection.distance;
+    const float shift_x = (hd_mission.shake[0][0] + phase * (hd_mission.shake[1][0] - hd_mission.shake[0][0])) * x_scale;
+    const float shift_y = -(hd_mission.shake[0][1] + phase * (hd_mission.shake[1][1] - hd_mission.shake[0][1])) * y_scale;
+    const float depth_scale = (hd_mission_far + hd_mission_near) / (hd_mission_far - hd_mission_near);
+    const float depth_bias = -2.0f * hd_mission_far * hd_mission_near / (hd_mission_far - hd_mission_near);
+    uint32 strips = 0;
+    for (uint32 slot = 0; slot < MISSION_ACTOR_COUNT; ++slot)
+    {
+        const HD_AIRCRAFT *aircraft = &hd_mission.aircraft[slot];
+        if (!aircraft->seen)
+            continue;
+        HD_POSE pose = hd_mission_aircraft_pose(aircraft, phase);
+        const float scale = (float)(1u << aircraft->mesh_level) / (float)(1u << aircraft->level);
+        pose.translation.vx *= scale;
+        pose.translation.vy *= scale;
+        pose.translation.vz *= scale;
+        pose.scale /= scale;
+        MATRIXF rotation;
+        QuatMatrixf(&pose.rotation, &rotation);
+        float data[HD_HEAT_POINTS + 2][4] = {{viewport.h / 240.0f, 0.0f, x_scale, y_scale}};
+        uint32 points = 0;
+        float min_x = 1.0f / x_scale, max_x = -min_x;
+        float min_y = 1.0f / y_scale, max_y = -min_y;
+        for (uint32 emitter = 0; emitter < HD_ENGINE_EMITTERS; ++emitter)
+        {
+            for (uint32 index = 0; index < HD_HEAT_SEGMENTS; ++index)
+            {
+                const HD_HEAT_SEGMENT *segment = &hd_mission.heat[slot][emitter][index];
+                if (!segment->seen)
+                    continue;
+                const VECTORF *a = &segment->position[0], *b = &segment->position[1];
+                VECTORF point = {a->vx + phase * (b->vx - a->vx), a->vy + phase * (b->vy - a->vy), a->vz + phase * (b->vz - a->vz)};
+                ApplyMatrixf(&rotation, &point, &point);
+                point.vx = (point.vx + pose.translation.vx) * pose.scale;
+                point.vy = (point.vy + pose.translation.vy) * pose.scale;
+                point.vz = (point.vz + pose.translation.vz) * pose.scale;
+                if (point.vz <= hd_mission_near || point.vz >= hd_mission_far)
+                    continue;
+                const float x = point.vx * focal / point.vz + shift_x / x_scale;
+                const float y = -point.vy * focal / point.vz + shift_y / y_scale;
+                if (fabsf(x) > 1.0f / x_scale + 8.0f || fabsf(y) > 1.0f / y_scale + 2.5f)
+                    continue;
+                const float before = segment->pattern_row[0], after = segment->pattern_row[1];
+                const float difference = after - before;
+                const float delta = difference - 16.0f * floorf((difference + 8.0f) / 16.0f);
+                const float row = before + phase * delta;
+                float *entry = data[2 + points++];
+                entry[0] = x;
+                entry[1] = y;
+                entry[2] = (depth_scale + depth_bias / point.vz) * 0.5f + 0.5f;
+                entry[3] = row - 16.0f * floorf(row / 16.0f);
+                min_x = fminf(min_x, x - 8.0f);
+                max_x = fmaxf(max_x, x + 8.0f);
+                min_y = fminf(min_y, y - 2.5f);
+                max_y = fmaxf(max_y, y + 2.5f);
+            }
+        }
+        if (!points)
+            continue;
+        if (!strips)
+        {
+            if (!vid_capture_target_color(renderer->heat_image))
+                return -1;
+            vid_viewport(viewport);
+            vid_pass(renderer->heat_material);
+        }
+        // one quad covers the combined refraction field of both engines
+        data[0][1] = (float)points;
+        data[1][0] = min_x;
+        data[1][1] = min_y;
+        data[1][2] = max_x;
+        data[1][3] = max_y;
+        vid_uniforms(&data[0][0], points + 2);
+        if (!vid_submit(renderer->heat_geometry, NULL, 0, 6))
+            return -1;
+        strips += points;
+    }
+    return (sint32)strips;
 }
 
 static sint32 hd_feedback_prepare(void)
@@ -8588,7 +8957,7 @@ static sint32 hd_mission_begin_draw(VID_RECT viewport, float phase)
     hd_mission_clear_color(clear);
     if (viewport.w > 0 && viewport.h > 0)
         hd_mission_prepare_aircraft_shadow(phase, 0);
-    return viewport.w > 0 && viewport.h > 0 && vid_begin(clear[0], clear[1], clear[2]);
+    return viewport.w > 0 && viewport.h > 0 && hd_mission_prepare_heat(viewport) && vid_begin(clear[0], clear[1], clear[2]);
 }
 
 static void hd_feedback_capture(void)
@@ -8695,6 +9064,8 @@ void hd_ui_finish_step(sint32 mission, sint32 transition)
     {
         hd_mission_clear_color(clear);
         hd_mission_prepare_aircraft_shadow(1.0f, 0);
+        if (!hd_mission_prepare_heat(viewport))
+            goto failed;
     }
     if (!hd_ui_page_scratch || viewport.w <= 0 || viewport.h <= 0 || !vid_begin(clear[0], clear[1], clear[2]))
         goto failed;

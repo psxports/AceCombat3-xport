@@ -221,7 +221,7 @@ static void mission_render_frame(void (*callback)(void))
     HD_WORLD_POSE replay_camera;
     uint32 shot_serial;
     if (camera_shot_render_view(replay_camera.position, &replay_camera.rotation, &shot_serial))
-        hd_mission_capture_world_view(replay_camera, &game_runtime.camera_proj, game_runtime.camera_control.mode, game_runtime.camera_control.view_actor, shot_serial);
+        hd_mission_capture_world_view(&game_runtime.camera_view.pose, replay_camera, &game_runtime.camera_proj, game_runtime.camera_control.mode, game_runtime.camera_control.view_actor, shot_serial);
     else
         hd_mission_capture_view(&game_runtime.camera_view.pose, &game_runtime.camera_proj, game_runtime.camera_control.mode, game_runtime.camera_control.view_actor, game_runtime.camera_control.shot_phase);
     matrix_build_transpose(game_runtime.camera_view.pose.angles, &game_runtime.mission_matrices.camera, &game_runtime.mission_matrices.view);

@@ -384,15 +384,42 @@ uint32 hud_hd_radar_mirror(const void *packet, uint32 bank)
 
 sint32 hud_hd_anchor(const void *packet, uint32 bank)
 {
-    if (!packet || bank >= 2 || !hud_control.instrument_bank_data[bank])
+    if (!packet || bank >= 2)
         return 0;
-    const uintptr_t offset = (uintptr_t)packet - (uintptr_t)hud_control.instrument_bank_data[bank];
-    if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, speed) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, altitude))
-        return -1;
-    if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, altitude) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, timer))
-        return 1;
-    if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, timer) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, gauge))
-        return -1;
+    if (hud_control.instrument_bank_data[bank])
+    {
+        const uintptr_t offset = (uintptr_t)packet - (uintptr_t)hud_control.instrument_bank_data[bank];
+        if (offset == offsetof(HUD_INSTRUMENT_GPU_BANK, color_mark_lines[0]) ||
+            offset == offsetof(HUD_INSTRUMENT_GPU_BANK, color_frame_lines[1]))
+            return HD_HUD_ANCHOR_BRIDGE;
+        if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, speed) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, altitude))
+            return -1;
+        if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, altitude) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, timer))
+            return 1;
+        if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, timer) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, gauge))
+            return -1;
+        if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, gauge) && offset < offsetof(HUD_INSTRUMENT_GPU_BANK, color_frames))
+            return 1;
+        if (offset >= offsetof(HUD_INSTRUMENT_GPU_BANK, color_frames) && offset < sizeof(HUD_INSTRUMENT_GPU_BANK))
+            return -1;
+    }
+    if (hud_control.packets.bank_data[bank])
+    {
+        const uintptr_t offset = (uintptr_t)packet - (uintptr_t)hud_control.packets.bank_data[bank];
+        const uintptr_t radar_sprites = offsetof(HUD_GPU_BANK, submitted_sprites);
+        if (offset >= radar_sprites && offset < radar_sprites + hud_control.packets.spr_count * sizeof(SPRT) &&
+            (offset - radar_sprites) % sizeof(SPRT) == 0)
+            return -1;
+        if (offset >= offsetof(HUD_GPU_BANK, lines) && offset < offsetof(HUD_GPU_BANK, masks))
+            return -1;
+    }
+    if (hud_control.notice_packets.bank_data[bank])
+    {
+        const uintptr_t offset = (uintptr_t)packet - (uintptr_t)hud_control.notice_packets.bank_data[bank];
+        if (offset < offsetof(HUD_NOTICE_PACKET_BANK, notice) ||
+            (offset >= offsetof(HUD_NOTICE_PACKET_BANK, portrait) && offset < sizeof(HUD_NOTICE_PACKET_BANK)))
+            return 1;
+    }
     return 0;
 }
 
@@ -2928,7 +2955,11 @@ uint32 hud_draw_context(const HUD_CONTEXT *context)
     uint32 result;
     FUNCTION_MARKER(0x8003A0B4, "ACE3.BIN");
     hud_update_alert_colors(context);
+    const uint32 score_begin = game_runtime.mission_control.packet_cur;
     hud_draw_mission_scores();
+    const uint32 score_end = game_runtime.mission_control.packet_cur;
+    if (score_end > score_begin)
+        hd_hud_anchor_packets(mission_native_packet_span(score_begin, score_end - score_begin), score_end - score_begin, 1);
     hud_notice_draw_frame(context);
     hud_radar_draw_frame(context);
     hud_markers_draw();
@@ -7941,6 +7972,7 @@ void hud_draw_center_reference(void)
         prim->p[1].x = (sint16)(uint16)(right[i]);
         prim->p[1].y = (sint16)(uint16)(120);
         prim->p[0].y = (sint16)(uint16)(120);
+        hd_hud_anchor_packets(prim, sizeof(*prim), i == 0 ? -1 : 1);
         count = hud_control.flight_packets.used[HUD_FLIGHT_LINES] + 1;
         packet += 16;
         hud_control.flight_packets.used[HUD_FLIGHT_LINES] = count;

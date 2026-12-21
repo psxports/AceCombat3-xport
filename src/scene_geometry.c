@@ -961,6 +961,8 @@ uint32 scene_geometry_prelit_factor(const FLIGHT_CONTROL *effect, uint16 ticks)
     return factor;
 }
 
+static void scene_geometry_capture_thrust(uint32 slot, uint32 emitter, uint32 packet, const FLIGHT_CONTROL *record, uint32 color);
+
 void scene_geometry_draw_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entries, uint16 ticks, SCENE_RENDER_STREAM *stream)
 {
     SCENE_MESH_CONTEXT context;
@@ -978,6 +980,26 @@ void scene_geometry_draw_composites(const SCENE_GEOMETRY_COMPOSITE_BUFFER *entri
         const SCENE_GEOMETRY_COMPOSITE *record = scene_geometry_composite_record(entries, index);
         if (record->hd_only)
         {
+            if (record->callback == scene_geometry_draw_composite_variant_1 && record->effect && (sint16)record->effect->thrust > 0)
+            {
+                const AIRCRAFT_THRUST_METADATA *metadata = &game_runtime.aircraft_thrust_metadata;
+                const sint32 strength = (sint16)record->effect->thrust > 4096 ? 4096 : (sint16)record->effect->thrust;
+                uint32 color = 0x333333;
+                if (!(game_runtime.gameplay_counter & 1))
+                {
+                    color = 0;
+                    const uint32 far[3] = {metadata->far_color & 255u, (metadata->far_color >> 12) & 255u, (metadata->far_color >> 16) & 255u};
+                    for (uint32 channel = 0; channel < 3; ++channel)
+                    {
+                        const uint32 base = (metadata->base_rgbc >> (channel * 8)) & 255u;
+                        color |= ((base * (4096 - strength) + far[channel] * strength) >> 12) << (channel * 8);
+                    }
+                }
+                for (uint32 emitter = 0; emitter < metadata->count && emitter < 2; ++emitter)
+                {
+                    scene_geometry_capture_thrust(record->render_slot, emitter, 0, record->effect, color);
+                }
+            }
             hd_mission_capture_aircraft(record, ticks);
             result = scene_geometry_composite_level(entries, ++index);
             continue;
@@ -1844,9 +1866,70 @@ typedef char scene_composite_packet_layout_check[sizeof(POLY_G4) == 36 && offset
 
 static void scene_geometry_draw_composite_segments(const SCENE_MESH_CONTEXT *state, SCENE_COMPOSITE_THRUST_WORK *effect, uint32 phase_origin, SCENE_RENDER_STREAM *stream);
 
-static SVECTOR scene_composite_vector(uint32 xy, uint32 z)
+static VECTORF scene_composite_vector(uint32 xy, uint32 z)
 {
-    return (SVECTOR){(sint16)xy, (sint16)(xy >> 16), (sint16)z, 0};
+    return (VECTORF){(sint16)xy, (sint16)(xy >> 16), (sint16)z};
+}
+
+static void scene_geometry_capture_shimmer(uint32 slot, uint32 emitter, uint32 phase_origin, uint32 tick, uint32 mask,
+                                           XY extent, const VECTORF *direction, const VECTORF *target, XY spread)
+{
+    uint32 phase = (((sint32)phase_origin >> 3) - (tick << 1)) & 255u;
+    float distance = (sint16)extent.x - (float)(effect_noise.sample[phase] & 127u);
+    float step = (sint16)extent.y;
+    for (uint32 i = 0; i < 16 && mask; ++i, mask >>= 2)
+    {
+        distance += step;
+        step *= 63.0f / 64.0f;
+        phase += 2;
+        if (!(mask & 1u))
+            continue;
+        const float fraction = distance / 4096.0f;
+        const sint32 x = spread.x ? (sint16)effect_noise.sample[phase & 255u] % spread.x : 0;
+        const sint32 y = spread.y ? (sint16)effect_noise.sample[(phase + 1u) & 255u] % spread.y : 0;
+        const VECTORF point = {
+            direction->vx + (target->vx - direction->vx) * fraction + x * (distance + 512.0f) / 2048.0f,
+            direction->vy + (target->vy - direction->vy) * fraction + y * (1.0f + fraction),
+            direction->vz + (target->vz - direction->vz) * fraction,
+        };
+        hd_mission_capture_heat(slot, emitter, i, &point, (phase >> 1) & 15u);
+    }
+}
+
+static void scene_geometry_capture_thrust(uint32 slot, uint32 emitter_index, uint32 packet, const FLIGHT_CONTROL *record, uint32 color)
+{
+    const AIRCRAFT_THRUST_METADATA *metadata = &game_runtime.aircraft_thrust_metadata;
+    const AIRCRAFT_THRUST_EMITTER *emitter = &metadata->emitters[emitter_index];
+    const VECTORF direction = scene_composite_vector(emitter->direction_xy, emitter->direction_z);
+    VECTORF target = scene_composite_vector(emitter->color_xy, emitter->color_z);
+    if (metadata->uses_axes)
+    {
+        for (uint32 axis = 0; axis < 2; ++axis)
+        {
+            const float value = (sint16)record->axis[axis];
+            target.vy += fabsf(value) * (value < 0.0f ? emitter->axis_low[axis] : emitter->axis_high[axis]) / 4096.0f;
+        }
+    }
+    const float strength = fminf((sint16)record->thrust / 4096.0f, 1.0f);
+    const VECTORF blended = {
+        direction.vx + (target.vx - direction.vx) * strength,
+        direction.vy + (target.vy - direction.vy) * strength,
+        direction.vz + (target.vz - direction.vz) * strength,
+    };
+    const VECTORF glow[2][4] = {
+        {scene_composite_vector(emitter->tip_xy[0], emitter->tip_z_word[0]), blended, direction, scene_composite_vector(emitter->tip_xy[1], emitter->tip_z_word[1])},
+        {scene_composite_vector(emitter->edge_xy[0], emitter->edge_z[0]), blended, direction, scene_composite_vector(emitter->edge_xy[1], emitter->edge_z[1])},
+    };
+    hd_mission_capture_engine(slot, emitter_index, packet, glow, color);
+    if (!packet)
+    {
+        const uint32 mask = ((game_runtime.flags & 0x20000000u ? record->emitter_bits : record->emitter_bits << 2) >> emitter_index) & 0x55555555u;
+        const XY spread = {.x = (sint16)(emitter->direction_xy - emitter->edge_xy[1]),
+                           .y = (sint16)((emitter->direction_xy >> 16) - (emitter->edge_xy[0] >> 16))};
+        const XY extent = {.xy = metadata->extent_xy};
+        scene_geometry_capture_shimmer(slot, emitter_index, record->phase_origin, game_runtime.gameplay_counter + emitter_index * 32,
+                                       mask, extent, &direction, &target, spread);
+    }
 }
 
 void scene_geometry_draw_composite_variant_1(const SCENE_MESH_CONTEXT *state, FLIGHT_CONTROL *record, SCENE_RENDER_STREAM *stream)
@@ -2033,20 +2116,20 @@ void scene_geometry_draw_composite_variant_1(const SCENE_MESH_CONTEXT *state, FL
         quads[1].p[1].xy.xy = value;
         value = xport_gte_read_data(14);
         quads[0].p[3].xy.xy = value;
-        const SVECTOR direction = scene_composite_vector(work.direction.xy.xy, work.direction.z);
-        const SVECTOR blended = scene_composite_vector(work.blended.xy.xy, work.blended.z);
-        const SVECTOR glow[2][4] = {
-            {scene_composite_vector(emitter->tip_xy[0], emitter->tip_z_word[0]), blended, direction, scene_composite_vector(emitter->tip_xy[1], emitter->tip_z_word[1])},
-            {scene_composite_vector(work.edge[0].xy.xy, work.edge[0].z), blended, direction, scene_composite_vector(work.edge[1].xy.xy, work.edge[1].z)},
-        };
-        hd_mission_capture_engine(state->render_slot, i, packet, glow);
+        scene_geometry_capture_thrust(state->render_slot, i, packet, record, color);
         ordering = state->local_ot + 19 + (sint32)bucket;
         start = stream->packet;
         effect_light_prepend_chain(ordering, 2, start, packet + 36, seed);
         stream->packet = packet + 72;
         value = work.active_mask;
         if (value != 0)
+        {
+            const VECTORF source = scene_composite_vector(work.direction.xy.xy, work.direction.z);
+            const VECTORF target = scene_composite_vector(work.color.xy.xy, work.color.z);
+            scene_geometry_capture_shimmer(state->render_slot, i, record->phase_origin, work.tick, value,
+                                           work.extent, &source, &target, work.spread);
             scene_geometry_draw_composite_segments(state, &work, record->phase_origin, stream);
+        }
         value = work.tick;
         work.tick = value + 32;
     }

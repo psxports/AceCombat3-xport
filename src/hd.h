@@ -72,7 +72,13 @@ enum
     HD_HUD_POINTS = HD_HUD_RADAR_EFFECT + 32
 };
 
+enum
+{
+    HD_HUD_ANCHOR_BRIDGE = 2
+};
+
 sint32 hd_hud_active(void);
+void hd_hud_anchor_packets(const void *packet, size_t bytes, sint32 edge);
 void hd_hud_points(uint32 key, uint32 count, const XY *original, const float (*screen)[2]);
 void hd_hud_bind(const void *packet, size_t stride, uint32 count, uint32 key);
 void hd_mission_set_sky_packets(uint32 first, uint32 end);
@@ -135,7 +141,7 @@ void hd_mission_set_screen_feedback(uint32 first, uint32 end);
 void hd_mission_add_screen_packets(uint32 first, uint32 end);
 sint32 hd_mission_capture_hud(const DRAWENV *environment, uint32 bank);
 void hd_mission_capture_view(const NATIVE_POSE *camera, const GAME_CAMERA_PROJ *projection, uint32 mode, uint32 view_actor, uint32 shot_phase);
-void hd_mission_capture_world_view(HD_WORLD_POSE pose, const GAME_CAMERA_PROJ *projection, uint32 mode, uint32 view_actor, uint32 shot_serial);
+void hd_mission_capture_world_view(const NATIVE_POSE *source, HD_WORLD_POSE pose, const GAME_CAMERA_PROJ *projection, uint32 mode, uint32 view_actor, uint32 shot_serial);
 void hd_mission_capture_mesh(const SCENE_GEOMETRY_MESH *input);
 void hd_mission_capture_mesh_bucket(uint32 slot, uint32 corners, uint32 face, uint32 bucket, const uint32 uv[3]);
 void hd_mission_capture_subdiv_bucket(const SCENE_SUBDIV_INPUT *input, sint32 flat, uint32 face, uint32 bucket, const uint32 uv[3]);
@@ -179,7 +185,8 @@ void hd_mission_forget_trail(uint32 family, uint32 group);
 void hd_mission_capture_trail_section(uint32 family, uint32 group, uint32 section, const uint32 points[][3], sint32 tip);
 void hd_mission_capture_trail_face(uint32 family, uint32 group, const uint32 sections[2], uint32 packet, sint16 first, sint16 second, sint32 line);
 void hd_mission_set_trail_packets(uint32 first, uint32 end, XY center);
-void hd_mission_capture_engine(uint32 slot, uint32 emitter, uint32 packet, const SVECTOR glow[2][4]);
+void hd_mission_capture_engine(uint32 slot, uint32 emitter, uint32 packet, const VECTORF glow[2][4], uint32 color);
+void hd_mission_capture_heat(uint32 slot, uint32 emitter, uint32 index, const VECTORF *point, uint32 pattern_row);
 
 enum
 {
@@ -271,6 +278,8 @@ enum
 };
 
 sint32 hd_mission_draw_world(VID_RECT viewport, float phase, uint32 texture_window, uint32 parts);
+sint32 hd_mission_prepare_heat(VID_RECT viewport);
+sint32 hd_mission_draw_heat(VID_RECT viewport, float phase);
 sint32 hd_mission_draw_sky(VID_RECT viewport, float phase);
 sint32 hd_mission_present(float phase);
 sint32 hd_mission_prepare_aircraft_shadow(float phase, uint32 texture_window);
